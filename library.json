@@ -29,7 +29,7 @@
     "url": "https://github.com/janhavelka/INA3221.git"
   },
   "license": "MIT",
-  "homepage": "https://www.thymos.cz",
+  "homepage": "https://github.com/janhavelka/INA3221",
   "frameworks": [
     "arduino",
     "espidf"
