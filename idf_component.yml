@@ -2,6 +2,8 @@ dependencies:
   idf: '>=6.0.0'
 description: Production-grade INA3221 triple-channel power monitor driver.
 license: MIT
+maintainers:
+  - "Jan Havelka (THYMOS Solution s.r.o.) <info@thymos.cz>"
 repository: https://github.com/janhavelka/INA3221.git
 targets:
 - esp32s2
