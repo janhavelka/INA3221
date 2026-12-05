@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clarified current build/HIL evidence, fixture and restoration requirements,
   contribution/release checks, and links from generated API documentation.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
+- Stop recompiling the framework on every PlatformIO build: `generate_version.py`
+  also runs as a `post:` script and adds the build time and commit to project
+  sources only.
 
 ### Removed
 
