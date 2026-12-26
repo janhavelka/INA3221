@@ -10,11 +10,10 @@ example command surface and retains a reviewable report.
 
 ## Configured stack and reference fixture
 
-The repository exact-pins pioarduino `platform-espressif32` `55.03.311`, which
-contains Arduino-ESP32 `3.3.11`, ESP-IDF `5.5.5`, esptool `5.3.0`, and the GCC
-14.2.0 toolchain. The ESP32-S3 environment assumes 4 MB QIO flash, 2 MB QSPI
-PSRAM, USB Serial/JTAG HWCDC, SDA on GPIO 8, SCL on GPIO 9, and an INA3221 at
-`0x40`. The runner checks those framework versions and memory sizes, and
+The repository pins pioarduino `platform-espressif32` `55.03.311`. The ESP32-S3
+reference fixture uses USB Serial/JTAG HWCDC, SDA on GPIO 8 and SCL on GPIO 9.
+The runner checks the library version from `library.json`, Arduino-ESP32
+`3.3.11`, ESP-IDF `5.5.5`, 4 MB flash and 2 MB PSRAM. It also
 expects exactly one healthy INA3221 at `0x40`. Different memory layouts,
 addresses or target fixtures require reviewed runner expectations as well as
 changes to `platformio.ini` and `examples/common/BoardConfig.h` before claiming
@@ -42,14 +41,15 @@ it does not preserve arbitrary pre-run settings. The chip has no EEPROM/NVM.
 
 ## Build, upload, and run
 
-From the repository root, use a clean S3 build and the actual fixture port:
+Run these commands from the repository root with the identified S3 fixture.
 
 ```powershell
+$port = Read-Host "Fixture serial port"
 .\scripts\pio.cmd run -e esp32s3dev -t clean
 .\scripts\pio.cmd run -e esp32s3dev
-.\scripts\pio.cmd run -e esp32s3dev -t upload --upload-port COM26
+.\scripts\pio.cmd run -e esp32s3dev -t upload --upload-port $port
 python tools/hil_cli_runner.py --parser-self-test
-python tools/hil_cli_runner.py --port COM26 `
+python tools/hil_cli_runner.py --port $port `
   --stress-count 500 --stress-mix-count 500 `
   --sample-benchmark --benchmark-count 500 `
   --soak-hours 2 --soak-failure-limit 1 --no-soak-transcript `
@@ -57,11 +57,11 @@ python tools/hil_cli_runner.py --port COM26 `
   --transcript-file ..\INA3221-hil-evidence\qualification.transcript.txt
 ```
 
-Replace `COM26` and the external artifact paths as needed. Reports and raw
+Adjust the external artifact paths as needed. Reports and raw
 transcripts are run artifacts, so keep them outside this repository. DTR and
 RTS remain deasserted unless explicitly requested.
 
-The default suite currently contains 404 bounded steps; `--sample-benchmark`
+The default suite contains 404 bounded steps. `--sample-benchmark`
 adds three more. Every ordinary step is enclosed by a sequence-specific
 `HIL_BEGIN`/`HIL_END` frame, so an asynchronous prompt cannot be mistaken for
 command completion. It covers:
@@ -108,16 +108,9 @@ a power cycle restores chip defaults rather than the application's settings.
 The maintained ledger records only reviewed summaries. Raw generated artifacts
 remain external.
 
-The 2026-09-05 audit verification extended the suite and passed its host parser
-checks. The entries below predate these changes; they do not constitute hardware
-evidence for the audit fixes or the expanded 404-step suite.
-
-**3.2.0 qualification status (2026-09-08): NOT RUN.** COM11 and COM12 were
-enumerated as ESP USB serial interfaces, but neither was confirmed as an
-isolated ESP32-S2/S3 fixture wired to an INA3221. Hardware testing stopped at
-fixture identification; no firmware was uploaded, no HIL commands were sent,
-and no transcript or result hash was generated. Host parser checks and green
-CI do not qualify the hardware behavior of this release.
+**Physical qualification of v3.2.0 and the current branch remains NOT RUN.**
+The reviewed runs below used earlier firmware and shorter command suites.
+Neither establishes a pass for the current 404-step suite.
 
 | Date | Target and port | Stack | Result | Evidence |
 |---|---|---|---|---|
@@ -138,3 +131,37 @@ The automated command suite does not by itself prove:
 
 Those require controlled bench procedures and must be reported separately.
 Never perform destructive fault injection on production hardware.
+
+## Outstanding hardware checks
+
+### Conversion-ready timing
+
+The driver schedules the first triggered CVRF read using the maximum conversion
+time per quantity, enabled channel count and averaging count. At three channels,
+shunt plus bus, 8,244 microseconds per conversion and AVG_1024, the scheduling
+bound is 55,713,792 microseconds before the 100 microsecond wake margin. The
+earliest physical CVRF assertion across these settings is still unverified.
+See TI SBOS576C sections 7.4.1, 7.4.2.1, 7.6.2.1 and 7.6.2.16.
+
+A normal owner trace can confirm the scheduled wait but cannot show how
+much earlier CVRF became set. Use a separate bench test with exclusive bus
+access and no concurrent job. Start bounded, timestamped Mask/Enable polling
+immediately after the trigger write. Stop on readiness, transport failure or
+the test deadline. The last clear and first set readings bracket readiness.
+If the first read is already set, it establishes only an upper bound.
+
+Repeat for AVG_1, AVG_4, AVG_16 and AVG_1024. Vary conversion times, enabled
+channel counts and signal modes. Record the trigger, all reads and polling
+intervals on a logic analyzer. Reads consume CVRF and latched flags. Compare
+the observations with a single scan and the driver's scheduling bound before
+changing admission or polling timing.
+
+### Fixture qualification
+
+Run the current suite on an isolated reference fixture. Record the exact source
+commit, build configuration, firmware and fixture identity, report and transcript
+hashes, and any skipped cases. Keep separate evidence for each target and
+framework. In addition to the checks in the validation boundary, exercise PV
+with changing rail voltages, hysteresis and interrupted bus conversions, and
+verify TC during startup. Compare pin observations with register flags and
+the application's freshness policy.

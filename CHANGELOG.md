@@ -16,47 +16,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when no clock was configured.
 - Both example CLIs report the first failed `stress_mix` operation's status
   and detail. The HIL frame preserves its error code.
-- The core guard now catches parenthesized allocator calls, `%:include`
-  directives and framework headers with a leading `./`.
+- The ESP-IDF bus scan no longer sends INA3221 register pointers to unrelated
+  addresses. Both examples probe the bus at startup and check the selected
+  device during initialization. The `scan` and `scanina` commands check
+  identities once per responding INA3221 address. The Arduino scanner keeps
+  the configured Wire timeout.
 
 ### Changed
 
 - `readBlocking()` requires enabled channels and a combined shunt/bus mode.
-  Supply `nowMs` for explicit timeouts and all triggered reads. Violations
-  return `INVALID_CONFIG` before I2C. Automatic continuous reads still work
-  without a clock. Use owner jobs and `SampleBatch` validity masks for
-  partial data.
-- Extended the core guard to check direct Arduino and ESP-IDF dependencies
-  and common allocation constructs. Documented equal-shunt requirements
-  for total current and application policy after an identity mismatch.
-- Consolidated earlier development notes into the first published release
-  that included them; release comparisons now use published tags only.
-- Completed the power-valid integration contract and public API notes: PVF
-  polarity and freshness, hysteresis, unused-input wiring, VPU/PV ratings,
-  threshold quantization and application responsibility. Runtime behavior and
-  supported profiles are unchanged.
-- Clarified current build/HIL evidence, fixture and restoration requirements,
-  contribution/release checks, and links from generated API documentation.
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
-- Stop recompiling the framework on every PlatformIO build: `generate_version.py`
-  also runs as a `post:` script and adds the build time and commit to project
-  sources only.
+  Supply `nowMs` for explicit timeouts and triggered blocking reads.
+  Violations return `INVALID_CONFIG` before I2C. Automatic continuous reads
+  still work without a clock. For partial data use owner jobs and check
+  `SampleBatch` validity masks.
+- Documented power-valid polarity, freshness, wiring, thresholds and
+  hysteresis, the equal-shunt requirement for total current, and recovery
+  after identity mismatches. The supported profiles are unchanged.
+- Shared register encoding, tracked transfers and failure accounting across
+  driver paths. The public API is unchanged. Rebuild consumers with the
+  updated headers because the driver's private layout has changed.
+- HIL soak runs track peak latency without storing a timing list for every
+  command. The command sequence and reported metrics are unchanged.
+- Extended the core checks for framework headers and allocations, including
+  parenthesized allocator calls, `%:include` and leading `./` paths.
+- Applied PlatformIO build timestamps and commit IDs only to project sources to
+  avoid rebuilding the framework on every invocation.
+- Aligned author, copyright and contact metadata for THYMOS Solution s.r.o.
+  and Jan Havelka (info@thymos.cz).
 
 ### Removed
 
-- Removed completed PV-1 prompt files; the maintained audit record retains
-  resolution commits, verification and open timing/hardware qualification items.
+- Retired completed prompts and historical audit reports. The
+  [HIL guide](docs/HIL.md) keeps the reviewed hardware evidence and the
+  outstanding qualification and conversion-timing checks.
 
 ## [3.2.0] - 2026-09-08
 
-**Upgrade note:** `AlertSnapshot::timingControl` changes from a sticky OR to
-the latest observed raw TCF level. `true` still means TC high/no fault;
-`timingControlFault` exposes the inverse fault condition. Review code that
-relied on the old sticky behavior. Physical qualification of the expanded
-404-step suite is **NOT RUN**; see [HIL evidence](docs/HIL.md).
+**Upgrade from 3.1**
 
-All entries below resolve findings from the 2026-08-27 code audit of `3.1.0`
-and its independent follow-up reviews.
+`AlertSnapshot::timingControl` now holds the latest observed raw TCF level.
+`true` means TC high (no fault). Use `timingControlFault` for the inverse
+condition. Review code that relied on the former sticky OR across reads.
 
 ### Added
 
@@ -80,20 +80,13 @@ and its independent follow-up reviews.
   when an ordinary profile change has not yet taken effect.
 - Cancelling a staged sample preserves its already observed CVRF diagnostic
   while still publishing no partial sample and retaining the last good sample.
-- Closed further timing-guard gaps for keyword-adjacent character literals,
-  backslash-newline calls, and `delay()`. Numeric separators and raw-string
-  bodies remain supported without adding a parser dependency.
-- Independent verification closed further Mask/Enable gaps: raw diagnostic
-  reads now hand observed CVRF to legacy conversion state through the shared
-  consuming-read helper. Summation-channel and alert-latch setters now consume
-  and retain old flags before writing, as the datasheet requires; a failed
-  pre-read prevents the write. These two setters use three bounded callbacks;
-  Configuration and alert-limit setters still use two.
+- All Mask/Enable reads pass observed CVRF to an outstanding legacy
+  conversion. Summation and latch setters retain old flags before writing
+  and stop on a failed pre-read. These setters use three bounded callbacks.
+  Configuration and alert-limit setters use two.
 - Staged sample snapshots now retain observed conversion readiness during and
   after continuous or triggered reads, including a later channel-read failure.
   CVRF fault rechecks no longer move the recorded conversion start time.
-- The timing guard recognizes prefixed C++ character literals (`L`, `u`, `U`,
-  `u8`) so their closing quotes cannot hide a subsequent forbidden timing call.
 - Updated the HIL suite for triggered blocking reads, legacy cancellation,
   verified-setter transfer counts, Wire-safe maximum poll budgets, timing-control
   diagnostics, and the shunt-sum selection precondition. The previous suite
@@ -104,14 +97,10 @@ and its independent follow-up reviews.
   absolute extended monotonic deadline with a stalled-clock guard that resets on
   time or transfer progress, and publishes capture uptime in the caller's
   absolute domain across the 32-bit clock wrap.
-- Typed Configuration and alert setters marked the register unverified after a
-  successful write, which left `measurementConfigState()` `DIRTY` and blocked
-  every direct measurement read until a full `recover()`. All typed setters now
-  share one write/readback verifier, commit staged profile state only after a
-  matching read. A verified Configuration setter restores measurement certainty
-  to `APPLIED`; a verified alert setter preserves the alert family's prior
-  certainty. Failures preserve or invalidate certainty according to the observed
-  hardware effects.
+- Typed Configuration and alert setters commit profile changes only after
+  matching readback. A verified Configuration setter restores measurement
+  certainty to `APPLIED`. A verified alert setter preserves the prior
+  certainty of the full alert family.
 - An outstanding legacy conversion whose CVRF never arrived permanently rejected
   every owner job, `bind()` and `recover()`. Rebind and lifecycle/recovery jobs
   now abandon that stale bookkeeping bus-silently while taking over lifecycle
@@ -140,10 +129,6 @@ and its independent follow-up reviews.
   observation cache that a raw write or software reset could leave stale. They
   now compose the complete desired register from the retained profile and verify
   the readback.
-- The Mask/Enable verification readback consumed CVRF without handing the
-  observation to legacy conversion state, so a typed setter between a trigger
-  and a read left readiness permanently false. The handoff `readAlertFlags()`
-  performs is now shared by both paths.
 - Every Arduino owner poll path, including the sampler used by `stress_owner`,
   now caps or pauses the transfer budget that its fixed Wire timeout can honor,
   and the adapter reports an unsupported tighter callback deadline as a
@@ -178,9 +163,6 @@ and its independent follow-up reviews.
 
 ### Changed
 
-- Consolidated the audit and verification reports into one review record,
-  preserving the finding dispositions and corrections while keeping permanent
-  contracts in the README, changelog and public API documentation.
 - Documented that repeated synchronous typed setters intentionally retain their
   two-/three-callback write-and-verify behavior; identical Configuration writes
   can retrigger conversions, unlike a read-only reconciliation match.
@@ -203,27 +185,9 @@ and its independent follow-up reviews.
   `DEVICE_NOT_FOUND`, a callback-local `INVALID_CONFIG`/`INVALID_PARAM`
   rejection, or a driver-side abort before any callback. Adapters must report an
   accurate failure phase for this classification to hold.
-- Corrected public Doxygen contracts that did not match the implementation:
-  `readConversionReady()` (never returns `CONVERSION_NOT_READY`), `end()`
-  (bus-silent, performs no power-down), `softReset()` and a reset-bit
-  `writeConfig()` (a confirmed reset leaves certainty `DIRTY`, not `UNKNOWN`),
-  `writeRegister16()` (every accepted or ambiguous raw write invalidates its
-  certainty family), `profileGeneration()`, `cancelJob()`, `bind()`,
-  `SampleBatch::validChannels`, `PollJobSnapshot::conversionStartMs`, the
-  Mask/Enable setters, and the legacy observed-configuration getters.
-- Documented verified-setter callback counts, initial health telemetry,
-  power-down retention, timing-control semantics and the device-side TCF latch,
-  non-atomic live profile application, fixed-timeout adapter admission, legacy
-  cancellation, per-family certainty promotion, and the provenance of reserved
-  and transport-supplied error codes.
-- Clarified that callback-local validation may be bus-silent, that owner
-  transfer counts measure callback invocations rather than guaranteed physical
-  bus attempts, and which failure phases are treated as definitely not having
-  reached the device.
-- Replaced the stale v2 "managed synchronous driver" architecture description in
-  `AGENTS.md` with the current cooperative owner engine, and corrected the
-  repository layout, the lifecycle rule, the `recover()` health note, the
-  pre-initialization counter rule, and the saturating-counter description.
+- Clarified public contracts for raw writes, resets, readiness, transfer
+  counts and cancellation. A confirmed reset leaves both families `DIRTY`.
+  An ambiguous reset leaves them `UNKNOWN`.
 
 ## [3.1.0] - 2026-08-05
 
@@ -247,7 +211,6 @@ Includes earlier development work that was not separately published.
   commands, explicit coverage, fixture assumptions, and non-claims.
 - Added a PlatformIO post-builder upload-configuration hook that disables
   esptool `5.3.0`'s Unicode progress bar on legacy Windows code pages.
-
 - Added the production `TransportConfig` and complete fixed-size
   `DeviceProfile`, including integer shunt calibration/direction and the full
   managed alert profile.
@@ -282,9 +245,6 @@ Includes earlier development work that was not separately published.
   stable COM-port identity for long HIL sessions.
 - Updated GitHub Actions to the current Node 24 action majors and preserved the
   `INA3221` component directory name in ESP-IDF container builds.
-- Consolidated maintained documentation under `docs/` and removed completed
-  audits, dated validation reports, task prompts, generated extraction archives,
-  and implementation-era research material.
 - Expanded the hardware-validation runner across every operating mode,
   averaging and conversion-time value, all three channel configuration paths,
   direct measurements on all channels, cooperative sample/cancel jobs,
@@ -296,25 +256,16 @@ Includes earlier development work that was not separately published.
   steps before the optional three benchmarks.
 - Exposed the public alternate power-down encoding through the Arduino and
   native ESP-IDF example CLIs as `mode pda` and added exact HIL readback.
-- Reorganized and expanded the README with hardware/address guidance, profile
-  validation/defaults, the complete cooperative job lifecycle, fixed-unit
-  sample semantics, alert/configuration certainty, error recovery, installation,
-  examples, generated-documentation instructions, and a documentation map.
-- Added focused Arduino/PlatformIO and native ESP-IDF example runbooks covering
-  board configuration, build/flash commands, demonstrated ownership flow, CLI
-  entry points, and the boundary between build and HIL evidence.
+- Added Arduino and native ESP-IDF guides for wiring, builds, CLI commands
+  and hardware validation.
 - Completed public-header Doxygen coverage for production and compatibility
   APIs, data/result types, utility conversions, transport/profile fields,
   register constants, and generated version macros.
 - Made Doxygen omit internal engineering/example implementation surfaces and
   fail on undocumented public symbols or missing parameter documentation.
-- Updated the native ESP-IDF guide to describe v3 as the current production API.
-- Replaced stale contribution and security guidance with current validation,
-  release, disclosure, and supported-version policies.
 - Removed uncalled Arduino example wrappers, duplicated CLI/log formatting,
   obsolete native-test Arduino/Wire stubs, and TunnelMonitor-only version
   generator logic that could never run in this repository.
-
 - Made the shared-bus production path explicitly single-owner, serialized,
   non-reentrant, non-ISR, non-copyable, and non-movable. The library owns no bus,
   task, lock, retry/recovery policy, or deadline renewal.
@@ -351,8 +302,8 @@ Includes earlier development work that was not separately published.
   avoiding pioarduino `55.03.311`'s false `setClock()` failure before any
   device handles exist, and verified the applied clock before publishing the
   example transport context.
-- Increased the bounded example owner-job deadline to five seconds so manual
-  progress inspection and exact-budget stepping do not expire healthy jobs.
+- Allowed at least five seconds for example owner jobs to accommodate
+  manual inspection and stepping.
 - Fixed the Doxygen main-page collision and made the ESP-IDF CI container keep
   the local component's `INA3221` directory name.
 - Avoided flushing the two-byte CLI prompt on ESP32-S3 HWCDC, where a
@@ -363,12 +314,9 @@ Includes earlier development work that was not separately published.
   transport callback bound, so the default 50 ms per-transfer ceiling cannot
   make a healthy three-channel triggered read fail admission against the former
   fixed 200 ms deadline.
-- Removed stale documentation that referred to the released v3 API as a future
-  major version or claimed `0.1.x` was the supported release.
 - Corrected contributor guidance to reference the tracked `.clang-format`, and
   corrected the HIL runner's `pyserial` installation guidance and strict final
   health classification.
-
 - Preserved latched alert events across destructive Mask/Enable reads until the
   application explicitly takes them.
 - Exposed uncertainty when a failed or short Mask/Enable transfer may already
@@ -381,10 +329,9 @@ Includes earlier development work that was not separately published.
 - Rejected compatibility setter changes that would leave enabled-channel,
   calibration, or alert-summation profile invariants invalid before any I2C.
 
-## [2.0.0] - 2026-06-29
+## [2.0.0] - 2026-07-01
 
-The original release notes carry the date above; the tag and GitHub release
-were published on 2026-07-01.
+The original release notes were dated 2026-06-29.
 
 ### Added
 - Added `tickStatus(nowMs)` for callers that need the bounded `tick()` work

@@ -9,9 +9,6 @@ example targets ESP-IDF 6.0.1 and uses the new I2C master driver.
 This native target is independent of ESP-IDF `5.5.5` bundled with the
 pioarduino/Arduino-ESP32 example build.
 
-Release metadata is updated atomically by the release owner, with
-`library.json` as the source of truth.
-
 ## Component boundary
 
 The root `CMakeLists.txt` registers `src/INA3221.cpp` and exports `include/`.
@@ -86,10 +83,12 @@ cap.
    `startApplyProfile()`, `startReconcile()`, or `startPowerDown()` under the
    same admission policy.
 
-`cancelJob()` and `unbind()` are bus-silent. A confirmed/ambiguous write can
-leave configuration certainty `DIRTY`/`UNKNOWN`; inspect the terminal
-`HardwareEffect` and reconcile before measurement admission. Health state is
-passive telemetry and never suppresses an owner-admitted transfer.
+`cancelJob()` publishes a terminal result without using the bus. Take that
+result and inspect `HardwareEffect` before calling `unbind()`, which discards
+pending results and cached samples without powering down the device. Reconcile
+a `DIRTY` or `UNKNOWN` measurement configuration before sampling. Check alert
+certainty separately before relying on alert limits or summation settings.
+Health is passive telemetry.
 
 The authoritative successful-path callback maxima, triggered-conversion wake
 margin, and deadline admission rules are maintained in the root README's
@@ -98,22 +97,12 @@ limits each normal service call to one synchronous backend callback.
 
 ## Native example
 
-`examples/esp_idf/basic` provides:
-
-- `app_main` and the new `driver/i2c_master.h` API;
-- `esp_timer_get_time()` monotonic timestamps;
-- FreeRTOS bounded waits/yields;
-- a fixed 128-byte C command buffer and no Arduino compatibility facade;
-- zero-I2C bind, budget-one staged initialization, triggered fixed-unit sample,
-  progress, cancellation, and take-once result handling;
-- the existing scan, measurement, configuration, alert, raw register, health,
-  stress, and self-test diagnostics.
-
-The CLI exposes every cooperative job kind, explicit manual transfer budgets
-and automatic service, retained results/samples/alerts, full diagnostics and register mismatch
-evidence, runtime valid-address selection, runtime 10-400 kHz bus configuration,
-and transfer/owner/frequency stress. The transport callback still performs one
-attempt only; retry and bus recovery remain application policy.
+The [native CLI](https://github.com/janhavelka/INA3221/blob/main/examples/esp_idf/basic/README.md)
+uses `app_main`, `driver/i2c_master.h`, monotonic time from
+`esp_timer_get_time()`, FreeRTOS waits and a fixed 128-byte command buffer.
+It demonstrates initialization, sampling, configuration and diagnostics from
+one owner. Startup probes bus addresses. The `scan` and `scanina` commands
+limit INA3221 identity reads to responding addresses in `0x40` through `0x43`.
 
 ## ESP-IDF 6.0.1 build
 
@@ -138,20 +127,13 @@ python tools/check_core_timing_guard.py
 python tools/check_metadata_consistency.py
 ```
 
-A passing static check does not compile ESP-IDF headers, link the component, or
-prove either chip target. Local compile success may be claimed only from a real
-`idf.py` transcript. If `idf.py` is unavailable locally, record both target
-builds as `NOT RUN`.
+CI builds the native example for ESP32-S3 and ESP32-S2 in the ESP-IDF
+6.0.1 container. Check the build logs for the exact revision and both targets.
+The static checks above cover source contracts only.
 
-CI has a separate compiled-build job using the official ESP-IDF 6.0.1 container
-and runs sequential `idf.py` builds for ESP32-S3 and ESP32-S2. Only a successful
-job log proves those CI builds for a revision; workflow configuration by itself
-is not a passing result.
-
-Hardware validation is separate again. It must verify identity, scaling,
-conversion-ready/alert read-clear behavior, profile reconciliation, transport
-fault reporting, and owner-level recovery on a real fixture. INA3221 has no
-EEPROM/NVM, so rare program/erase latency is not applicable.
+Validate identity, scaling, read-clear flags, reconciliation, fault reporting
+and recovery separately on an identified native fixture. See the
+[hardware validation boundary](HIL.md).
 
 Official references:
 

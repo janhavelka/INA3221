@@ -133,15 +133,22 @@ gh run watch RUN_ID --exit-status
 gh run view RUN_ID --json headSha,status,conclusion
 ```
 
-Create the annotated tag only after that exact commit's run has completed
-successfully and HEAD still equals `$releaseCommit`:
+Check every commit pushed for this release. Resolve failures and verify
+the final commit's complete run. Confirm HEAD still equals `$releaseCommit`
+before creating the annotated tag.
 
 ```powershell
 git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin refs/tags/vX.Y.Z
 ```
 
-On GitHub, create a new release from the existing tag, use
+Check the pushed tag's own CI run before publishing. The current `ci.yml`
+only runs on pushes and pull requests to `main`. If no tag run exists,
+report the missing check and hold publication until the tag verification
+required by `AGENTS.md` is available. If a tag run fails, fix the cause,
+verify the new commit and repeat the check on the corrected unpublished tag.
+
+Once verified, create a GitHub release from the existing tag, use
 `INA3221 vX.Y.Z` as the title, copy/review the matching changelog section, and
 publish it. Do not move or reuse a published release tag.
 

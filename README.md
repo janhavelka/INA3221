@@ -6,15 +6,17 @@ native ESP-IDF.
 
 Library version: `v3.2.0`
 
-Version 3.2 adds legacy conversion cancellation, per-channel current direction
-in `Config`, explicit timing-control fault diagnostics, and the verified audit
-fixes for deadlines, configuration certainty and consuming reads.
+This guide describes `main`. The installation example pins the
+published `v3.2.0` tag. The stricter `readBlocking()` checks,
+`stress_mix` error reporting and scanner changes described here are
+[unreleased](CHANGELOG.md). Physical qualification of the
+expanded HIL suite remains [outstanding](docs/HIL.md).
 
-**Upgrading from 3.1:** `AlertSnapshot::timingControl` now holds the latest
-observed TCF level instead of a sticky OR across reads. `true` still means
-TC high/no fault; use `timingControlFault` for the inverse fault condition.
-Review any integration that relied on the former sticky behavior. Physical
-qualification of the expanded HIL suite is still [NOT RUN](docs/HIL.md).
+**Upgrading from 3.1**
+
+`AlertSnapshot::timingControl` now holds the latest observed TCF level.
+`true` means TC high (no fault). Use `timingControlFault` for the inverse
+condition and review any code that relied on the former sticky OR.
 
 The v3 production API separates application-owned I2C transport from a complete
 device profile and executes hardware work through one cooperative,
@@ -145,7 +147,9 @@ The normal lifecycle is:
    is pending.
 5. `takeJobResult()` consumes every terminal result exactly once.
 6. Start sample, profile, reconcile, or power-down jobs under the same policy.
-7. Finish `startPowerDown()` when required, then call bus-silent `unbind()`.
+7. If shutdown requires power-down, run `startPowerDown()` through completion
+   and check its result. Then call `unbind()`. It performs no I2C and discards
+   any pending result, cached sample and retained alerts.
 
 A successful power-down replaces the retained desired mode with `POWER_DOWN`.
 `startReconcile()` and `recover()` consequently keep the device powered down;
@@ -172,7 +176,6 @@ single-attempt implementations.
 #include "INA3221/INA3221.h"
 
 INA3221::INA3221 monitor;
-uint32_t nextRequestId = 1;
 
 INA3221::TransportConfig makeTransport() {
   INA3221::TransportConfig transport{};
@@ -195,47 +198,41 @@ INA3221::DeviceProfile makeProfile() {
   return profile;
 }
 
-void start(uint64_t nowMs) {
+INA3221::Status start(uint64_t nowMs) {
   INA3221::Status status = monitor.bind(makeTransport(), makeProfile());
-  if (!status.ok()) return;
-
-  status = monitor.startInitialize(nextRequestId++, nowMs + 1000);
-  if (!status.inProgress()) {
-    monitor.unbind();
-  }
+  if (!status.ok()) return status;
+  return monitor.startInitialize(1, nowMs + 1000);
 }
 
-void service(uint64_t nowMs) {
-  INA3221::JobProgress progress{};
-  (void)monitor.getJobProgress(progress);
+INA3221::Status service(uint64_t nowMs, INA3221::JobResult& result) {
+  INA3221::PollContext poll{};
+  poll.nowMs = nowMs;
+  poll.maxTransfers = 1;
+  INA3221::Status status = monitor.pollJob(poll);
+  if (status.inProgress()) return status;
 
-  if (!progress.resultPending && progress.state == INA3221::JobTerminalState::ACTIVE) {
-    INA3221::PollContext poll{};
-    poll.nowMs = nowMs;
-    poll.deadlineMs = progress.deadlineMs;
-    poll.transferTimeoutMs = 20;
-    poll.maxTransfers = 1;
-    (void)monitor.pollJob(poll);
-    (void)monitor.getJobProgress(progress);
-  }
+  // Take the terminal result even when the job failed.
+  status = monitor.takeJobResult(result);
+  if (!status.ok()) return status;
+  if (!result.status.ok()) return result.status;
 
-  if (!progress.resultPending) return;
-
-  INA3221::JobResult result{};
-  if (!monitor.takeJobResult(result).ok()) return;
-  if (!result.status.ok()) {
-    // Inspect result.state and result.hardwareEffect before retry/reconcile.
-    return;
+  if (result.kind == INA3221::JobKind::INITIALIZE) {
+    return monitor.startTriggeredSample(
+        INA3221::Mode::SHUNT_BUS_TRIG, 2, nowMs + 1000);
   }
-  if (result.sampleValid) {
-    consume(result.sample);
-  }
+  return result.status;
 }
 ```
 
-After successful initialization of the triggered profile above, schedule
-`startTriggeredSample(Mode::SHUNT_BUS_TRIG, id, deadline)` for an atomic
-triggered batch. For mixed-age continuous reads, first apply a continuous-mode
+Supply the two transport callbacks and `applicationBus`. Call `start()` once.
+While the returned status is `IN_PROGRESS`, schedule `service()` with a fresh
+monotonic timestamp and an application-owned `JobResult`. On success, check
+`result.sampleValid` and the channel and quantity masks before using the sample.
+On failure, report the status and inspect the failed job's hardware effect
+before deciding how to recover. The one-second deadlines assume the example
+profile and frequent polling.
+
+For mixed-age continuous reads, first apply a continuous-mode
 profile, then use `startContinuousSample(id, deadline, consumeAlerts)`.
 The triggered example needs repeated application-scheduled acquisitions to
 keep PV current; the default PV window also needs board-specific review.
@@ -256,8 +253,9 @@ a valid measurement and is not itself a validity signal.
 Each committed batch also carries coherence, capture uptime, request ID, and
 profile generation. Triggered samples use `TRIGGERED_ATOMIC`; continuous reads
 use `CONTINUOUS_MIXED_AGE` because channel registers are read sequentially.
-Partial work is never published as the last-good sample, and `peekLastSample()`
-performs no I2C.
+A failed job preserves the previous sample. A completed job can still have
+invalid quantities, so check the masks even when `sampleValid` is true.
+`peekLastSample()` performs no I2C.
 
 The shunt-sum register adds shunt **voltages**. Treat the sum or its alert
 limit as total current only when all selected channels have equal shunt
@@ -293,11 +291,15 @@ record. The library never fabricates alert evidence that could have been lost.
 Every terminal `JobResult` includes its `HardwareEffect`. Inspect that together
 with `measurementConfigState()` and `alertConfigState()`:
 
-| State | Meaning | Owner action |
-|---|---|---|
-| `APPLIED` | Desired managed state was read back and verified | Measurement may be admitted |
-| `DIRTY` | Managed state changed or a read proved it differs from the retained profile | Reconcile before measurement |
-| `UNKNOWN` | Hardware acceptance or retained state is ambiguous | Reconcile or fully initialize |
+| State | Meaning for the register family |
+|---|---|
+| `APPLIED` | The driver verified the desired state by readback. |
+| `DIRTY` | A managed write or observed drift requires reconciliation. |
+| `UNKNOWN` | Hardware acceptance or retained state is ambiguous. |
+
+Owner samples require `measurementConfigState() == APPLIED`. They can still
+run while the alert family needs reconciliation. Verify `alertConfigState()`
+before relying on programmed limits, latches or summation settings.
 
 `HardwareEffect::PARTIAL` and `INDETERMINATE` deliberately avoid claiming
 rollback after confirmed or ambiguous writes.
@@ -317,10 +319,11 @@ hardware transaction. A live apply can transiently expose the newly written
 Configuration register alongside older alert limits until the job completes;
 admit it only under application policy appropriate for the connected load.
 
-When profile or power-down readback fails, `JobResult::mismatchValid` is true
-and `mismatchRegister`, `mismatchExpected`, `mismatchActual`, and
-`mismatchMask` retain the first exact comparison failure. These fields are
-zero/false for results that did not fail register verification.
+If a profile or power-down verification read completes and the masked values
+differ, `JobResult::mismatchValid` is true. The result records the first
+`mismatchRegister`, `mismatchExpected`, `mismatchActual` and `mismatchMask`.
+A transport failure leaves `mismatchValid` false because there was no
+comparison. Check `result.status` in both cases.
 
 <a id="power-valid-integration"></a>
 
@@ -397,8 +400,9 @@ count read, optional write, and readback verification for every managed
 register; already-matching profiles use fewer calls.
 
 If triggered CVRF is low at the first eligible check, the engine retains the
-observed alert bits and uses a fixed 50 ms fault-recheck interval. If another
-bounded read cannot fit, it remains bus-silent until the absolute deadline.
+observed alert bits. A strictly later poll starts a 50 ms wait before the
+next check. If another bounded read cannot fit, the engine remains bus-silent
+until the absolute deadline.
 The fault-path read count is therefore bounded by that deadline, not by the
 eight-callback success figure.
 
@@ -428,7 +432,8 @@ values for one conversion:
 channel count and averaging sample count. After the trigger callback returns, a
 strictly later poll timestamp becomes the conversion-wait origin. The job waits
 the maximum cycle plus a fixed 100 µs wake margin, rounded up to milliseconds,
-before its first CVRF/alert read.
+before its first CVRF/alert read. The [HIL guide](docs/HIL.md) explains how
+to measure the earliest ready indication separately on hardware.
 
 Before writing the trigger, the driver rejects a deadline that cannot contain
 the one-tick origin advance, maximum conversion wait, and successful-path
@@ -488,15 +493,19 @@ shared-I2C-owner steady path.
 maps both onto `DeviceProfile::shunts[i]`, and `getConfig()` reports them back,
 so `readCurrent()`, `readPower()` and `readChannel()` apply the same sign
 convention as the fixed-unit owner path. These direct getters preserve
-fractional current. The legacy getters report the latest
-*observed* Configuration register, which a raw `writeConfig()` or a software
-reset can leave different from the retained `deviceProfile()`.
+fractional current.
+
+`getConfig()` returns a cached compatibility view. A successful `writeConfig()`
+updates this view, and a confirmed reset restores its hardware defaults.
+Both can leave it different from the retained `deviceProfile()`.
+`readConfig()`, generic reads and non-reset generic writes leave the view
+unchanged. Reconcile to restore and verify the retained profile.
 
 | Compatibility operation | Worst-case transfer behavior |
 |---|---|
 | `begin()` / `recover()` | Up to 35 synchronous callbacks in one call |
 | `probe()` | Two synchronous raw identity reads; no health update |
-| Direct raw/scaled read | One callback in continuous mode; triggered reads also consume Mask/Enable readiness, while `readChannel()` and `readPower()` use multiple data reads |
+| Direct measurement read | One callback per data register. Triggered reads can also consume Mask/Enable when readiness is uncached. |
 | Typed Configuration or alert-limit setter | Two callbacks: write plus verification readback |
 | Summation-channel or alert-latch setter | Three callbacks: consume prior Mask/Enable flags, write, then verify |
 | `powerDown()` | Up to three callbacks for read/write/verify |
@@ -547,8 +556,9 @@ even when the wrapper rejects its data. For single-quantity or partial data,
 use the owner jobs and check `enabledChannels`, `validChannels` and each
 channel's `validQuantities` in the resulting `SampleBatch`.
 
-An explicit timeout of 1 through `INT32_MAX` ms requires `nowMs`, as does any
-triggered read. Omitting the timeout or passing `AUTO_BLOCKING_TIMEOUT_MS`
+For `readBlocking()`, supply the transport's `nowMs` callback for every
+triggered acquisition and any explicit timeout of 1 through `INT32_MAX` ms.
+Owner jobs use `PollContext::nowMs`. Omitting the timeout or passing `AUTO_BLOCKING_TIMEOUT_MS`
 derives a bound from the profile, maximum conversion time, successful-path
 transfer count and per-transfer ceiling. Automatic continuous reads can run
 without a clock under those callback bounds, with zero capture uptime.
@@ -603,9 +613,15 @@ See the [native ESP-IDF integration guide](docs/IDF_PORT.md).
 
 ## Examples
 
+Both examples probe the bus at startup and verify the selected device during
+initialization. The `scan` command displays responding bus addresses and checks
+INA3221 identity at `0x40` through `0x43`. Use `scanina` to probe only those
+four addresses. Verify that register-pointer writes are safe for devices
+sharing those addresses before using either command.
+
 - [Arduino/PlatformIO bring-up CLI](https://github.com/janhavelka/INA3221/blob/main/examples/01_basic_bringup_cli/README.md):
   complete cooperative job control, address/frequency lifecycle, all chip
-  setters, retained sample/alert/register-mismatch evidence, exact transfer
+  setters, retained sample/alert/register-mismatch evidence, adapter
   counters, full diagnostics, framed HIL, stress, and self-test commands.
 - [Native ESP-IDF application](https://github.com/janhavelka/INA3221/blob/main/examples/esp_idf/basic/README.md): native
   `app_main`, `driver/i2c_master.h`, `esp_timer`, FreeRTOS waits, fixed C
@@ -648,8 +664,6 @@ parameter documentation with warnings treated as errors.
 - [Native ESP-IDF integration](docs/IDF_PORT.md) — bus ownership and adapter rules.
 - [Hardware-in-the-loop validation](docs/HIL.md) — reproducible fixture run and
   reviewed evidence ledger.
-- [Audit closeout](https://github.com/janhavelka/INA3221/blob/main/docs/CODE_AUDIT.md) — 3.2.0 remedies and historical software verification.
-- [Retained branch review](https://github.com/janhavelka/INA3221/blob/main/docs/RETAINED_BRANCH_AUDIT.md) — PV-1 resolution and open timing/hardware evidence questions.
 - [INA3221 datasheet](https://github.com/janhavelka/INA3221/blob/8b2fc66068ead8631e5eaa0b4ca9188c89294a46/docs/INA3221_datasheet.pdf) — authoritative
   bundled device reference.
 
