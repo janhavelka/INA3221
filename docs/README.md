@@ -17,6 +17,8 @@ contains maintained integration guidance and the primary device datasheet.
 
 ## Audit record
 
+- [Implementation prompt](prompts/01-audit-corrections.md) covers the two
+  blocking-read fixes, static checks, documentation and independent review.
 - [Finding-by-finding review](AUDIT_TRIAGE.md) filters all three reports as
   of 2026-12-26. Two `readBlocking()` issues remain actionable. It also
   separates the open tooling and hardware questions from driver defects.
@@ -30,9 +32,8 @@ contains maintained integration guidance and the primary device datasheet.
   and records the release and hardware-validation boundary. Permanent contracts
   remain in the README, changelog and public headers.
 
-Completed implementation prompts have been removed from the working tree;
-their instructions remain in Git history and their resolution commits/checks
-are recorded in the retained branch review. TIM-1 (earliest CVRF timing) and
+The completed PV-1 prompt remains in Git history. The retained branch review
+records its resolution and checks. TIM-1 (earliest CVRF timing) and
 HIL-1 (physical qualification) remain open. The historical 3.1.0 HIL results
 do not qualify the current 3.2.0 implementation.
 
