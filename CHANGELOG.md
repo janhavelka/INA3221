@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0–26 V return `OUT_OF_RANGE` and missing required data returns `NO_RESULT`.
 - Prevented an explicit blocking timeout from being reused for each transfer
   when no clock was configured.
+- The core guard now catches parenthesized allocator calls, `%:include`
+  directives and framework headers with a leading `./`.
 
 ### Changed
 

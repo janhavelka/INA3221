@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Check direct core includes and tokens without expanding macros or resolving aliases."""
+"""Check direct core includes and tokens without expanding macros or resolving aliases.
+
+This lexical scan sees inactive branches and cannot follow indirect calls.
+"""
 
 from __future__ import annotations
 
@@ -12,14 +15,9 @@ SCAN_DIRS = ("src", "include")
 VALID_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp"}
 
 FORBIDDEN_CALLS = {
-    "millis": re.compile(r"\bmillis\s*\("),
-    "micros": re.compile(r"\bmicros\s*\("),
-    "delay": re.compile(r"\bdelay\s*\("),
-    "delayMicroseconds": re.compile(r"\bdelayMicroseconds\s*\("),
-    "yield": re.compile(r"\byield\s*\("),
-    "malloc": re.compile(r"\bmalloc\s*\("),
-    "calloc": re.compile(r"\bcalloc\s*\("),
-    "realloc": re.compile(r"\brealloc\s*\("),
+    name: re.compile(rf"\b{name}\s*\(")
+    for name in ("millis", "micros", "delay", "delayMicroseconds", "yield",
+                 "malloc", "calloc", "realloc")
 }
 FORBIDDEN_USAGE = {
     **FORBIDDEN_CALLS,
@@ -31,7 +29,14 @@ FORBIDDEN_USAGE = {
     "std::string": re.compile(r"\bstd\s*::\s*string\b"),
 }
 
-INCLUDE_PREFIX_RE = re.compile(r"\s*#\s*include\s*")
+# A parenthesized name can suppress a function-like macro, e.g. (std::malloc)(n).
+# A control statement's opening parenthesis belongs to the condition.
+GROUPED_CALL_RE = re.compile(
+    r"(?P<control>\b(?:if|while|switch)\s*)?"
+    r"(?P<opens>(?:\(\s*)+)(?:::\s*)?(?:std\s*::\s*)?"
+    r"(?P<name>\w+)(?P<closes>(?:\s*\))+)\s*(?=\()"
+)
+INCLUDE_PREFIX_RE = re.compile(r"\s*(?:#|%:)\s*include\s*")
 HEADER_RE = re.compile(r'<([^>\n]+)>|"([^"\n]+)"')
 RAW_STRING_START_RE = re.compile(
     r'(?:u8|u|U|L)?R"(?P<delimiter>[^ ()\\\t\r\n]{0,16})\('
@@ -215,8 +220,14 @@ def find_violations(text: str) -> dict[str, int]:
         count = len(pattern.findall(code))
         if count:
             violations[name] = count
+    for call in GROUPED_CALL_RE.finditer(code):
+        name = call["name"]
+        opens = call["opens"].count("(") - bool(call["control"])
+        if name in FORBIDDEN_CALLS and opens >= call["closes"].count(")"):
+            violations[name] = violations.get(name, 0) + 1
     for header in headers:
-        if header in ("Arduino.h", "Wire.h") or header.startswith(("driver/", "freertos/")):
+        path = pathlib.PurePosixPath(header.replace("\\", "/")).as_posix()
+        if path in ("Arduino.h", "Wire.h") or path.startswith(("driver/", "freertos/")):
             rule = f"#include {header}"
             violations[rule] = violations.get(rule, 0) + 1
     return violations
@@ -225,7 +236,8 @@ def find_violations(text: str) -> dict[str, int]:
 def verify_guard() -> None:
     for header in ("Arduino.h", "Wire.h", "driver/i2c_master.h", "freertos/task.h"):
         for operand in (f'"{header}"', f"<{header}>"):
-            for prefix in ("#include ", "\ufeff#include", " /* x */ # /**/ inc\\\nlude\t/**/ "):
+            for prefix in ("#include ", "%:include ", "\ufeff#include",
+                           " /* x */ # /**/ inc\\\nlude\t/**/ "):
                 if find_violations(prefix + operand) != {f"#include {header}": 1}:
                     raise RuntimeError(f"guard missed include {prefix + operand!r}")
 
@@ -249,10 +261,21 @@ def verify_guard() -> None:
         if find_violations(snippet) != {rule: 1}:
             raise RuntimeError(f"guard missed {rule} in {snippet!r}")
 
+    for name in FORBIDDEN_CALLS:
+        for callee in (name, f"::{name}", f"std::{name}", f"(::std::{name})"):
+            if find_violations(f"({callee}) /* call */ (4);") != {name: 1}:
+                raise RuntimeError(f"guard missed parenthesized call to {callee}")
+
+    for header in ("./Wire.h", "./driver/i2c_master.h", r"freertos\task.h"):
+        if find_violations(f'#include "{header}"') != {f"#include {header}": 1}:
+            raise RuntimeError(f"guard missed include {header!r}")
+
     allowed = (
         '#include <new>\n#include "driver_tools.h"\n'
         'void f() = delete; std::string_view view; int newValue;\n'
         'MyString s; SerialPort port; TwoWires w; my_malloc(4);\n'
+        'auto allocator = (std::malloc); (my_calloc)(1, 2);\n'
+        'if (malloc) (void)inspect();\n'
         '/** String new malloc(4)\n#include <Arduino.h>\n */\n'
         '// continued \\\n#include "Wire.h"\n'
         'auto s = "new String" u8"std::string";\n'
