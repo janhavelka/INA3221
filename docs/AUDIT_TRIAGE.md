@@ -1,5 +1,27 @@
 # INA3221 audit triage
 
+## Independent re-audit, 2026-12-26
+
+The completed implementation at `1c26ffe` passed 164 native tests. Running
+that complete suite against the original `3647d51` driver reproduced six
+failures. A separate probe confirmed that the old driver allowed two and
+six callbacks on a clockless 1 ms budget with one and three channels enabled.
+The blocking wrapper needs no further change.
+
+Both CLIs discarded the error code in `stress_mix`. A host probe of each
+function with the driver and `FakeBus` reproduced `I2C_ERROR` for invalid
+configuration, out-of-range data and a transport timeout. Both now report
+the first failure and preserve its code in the HIL frame. The core guard
+also catches parenthesized calls and alternate direct include spellings.
+
+All 165 native tests passed, including checks for a reduced final callback
+budget, automatic timeout overflow and power overflow on an enabled channel
+the caller omitted. A separate 2,624-case host probe covered all eight modes,
+channel and output masks, clock and timeout choices, and out-of-range slots.
+Both ESP32-S2 and ESP32-S3 built with Arduino and native ESP-IDF 6.0.1.
+The 404 default and 407 benchmark dry-run commands matched `3647d51` exactly.
+TIM-1 and HIL-1 remain open.
+
 ## Implementation update, 2026-12-26
 
 The [implementation task](prompts/01-audit-corrections.md) started at

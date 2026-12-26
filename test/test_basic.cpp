@@ -2331,6 +2331,14 @@ void test_read_blocking_elapsed_budget_stops_before_second_read() {
   TEST_ASSERT_EQUAL_UINT32(10U, bus.readTimeouts[1]);
   TEST_ASSERT_EQUAL_UINT32(10U, bus.readTimeouts[2]);
   TEST_ASSERT_EQUAL_UINT32(21U, bus.chargedMs);
+
+  bus.clearReadLog();
+  const uint32_t before = bus.chargedMs;
+  TEST_ASSERT_TRUE(dev.readBlocking(&m, nullptr, nullptr, 11U).ok());
+  TEST_ASSERT_EQUAL_UINT8(2U, bus.readRegCount);
+  TEST_ASSERT_EQUAL_UINT32(10U, bus.readTimeouts[0]);
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.readTimeouts[1]);
+  TEST_ASSERT_EQUAL_UINT32(11U, bus.chargedMs - before);
 }
 
 void test_read_blocking_disabled_requests_are_bus_silent() {
@@ -2449,6 +2457,29 @@ void test_read_blocking_invalid_later_slot_preserves_outputs_and_masked_batch() 
     TEST_ASSERT_TRUE(dev.readBlocking(&ch1).ok());
     assertMeasurement({0.0f, 5.0f, 0.0f, 0.0f}, ch1);
   }
+}
+
+void test_read_blocking_propagates_overflow_from_unrequested_channel() {
+  FakeBus bus;
+  INA3221::INA3221 dev;
+  Config cfg = blockingConfig(bus);
+  cfg.ch2Enable = true;
+  cfg.shuntResistance[1] = 1.1e-6f;  // Rounds to 1 microohm.
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  writeFakeRegister(bus, cmd::REG_CH2_SHUNT, 0x7FF8U);
+  writeFakeRegister(bus, cmd::REG_CH2_BUS, 0x6590U);
+  ChannelMeasurement ch1 = kSentinel;
+  const uint32_t successes = dev.totalSuccess();
+  const Status st = dev.readBlocking(&ch1);
+  TEST_ASSERT_TRUE(st.code == Err::ARITHMETIC_OVERFLOW);
+  TEST_ASSERT_EQUAL_STRING("Power overflow", st.msg);
+  assertMeasurement(kSentinel, ch1);
+  TEST_ASSERT_EQUAL_UINT32(successes + 4U, dev.totalSuccess());
+  TEST_ASSERT_EQUAL_UINT32(0U, dev.totalFailures());
+  SampleBatch batch{};
+  TEST_ASSERT_TRUE(dev.peekLastSample(batch).code == Err::NO_RESULT);
+  writeFakeRegister(bus, cmd::REG_CH2_SHUNT, 0U);
+  TEST_ASSERT_TRUE(dev.readBlocking(&ch1).ok());
 }
 
 void test_read_blocking_late_transport_error_preserves_prior_sample() {
@@ -2595,6 +2626,11 @@ void test_read_blocking_rejects_oversized_timeout_without_i2c() {
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
   assertBlockingRejected(dev, bus, Err::INVALID_PARAM, CHANNEL_1, INT32_MAX + 1U);
+
+  dev.end();
+  cfg.i2cTimeoutMs = INT32_MAX;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  assertBlockingRejected(dev, bus, Err::ARITHMETIC_OVERFLOW);
 }
 
 // ============================================================================
@@ -2919,6 +2955,7 @@ int main() {
   RUN_TEST(test_read_blocking_requires_both_quantities_without_restricting_owner);
   RUN_TEST(test_read_blocking_full_measurements_and_slot_mapping);
   RUN_TEST(test_read_blocking_invalid_later_slot_preserves_outputs_and_masked_batch);
+  RUN_TEST(test_read_blocking_propagates_overflow_from_unrequested_channel);
   RUN_TEST(test_read_blocking_late_transport_error_preserves_prior_sample);
   RUN_TEST(test_read_blocking_preserves_existing_ownership_and_certainty);
   RUN_TEST(test_read_blocking_times_out_with_stalled_clock);

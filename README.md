@@ -487,9 +487,8 @@ shared-I2C-owner steady path.
 `Config` carries per-channel `direction` alongside `shuntResistance`. `begin()`
 maps both onto `DeviceProfile::shunts[i]`, and `getConfig()` reports them back,
 so `readCurrent()`, `readPower()` and `readChannel()` apply the same sign
-convention as the fixed-unit owner path. Float readers apply direction with a
-sign operation to preserve fractional current, rather than rounding through
-the whole-milliamp helper. The legacy getters report the latest
+convention as the fixed-unit owner path. These direct getters preserve
+fractional current. The legacy getters report the latest
 *observed* Configuration register, which a raw `writeConfig()` or a software
 reset can leave different from the retained `deviceProfile()`.
 
@@ -534,7 +533,9 @@ through one wrap for the active job. Poll at least once per 32-bit clock period.
 ### Blocking reads
 
 Each non-null `readBlocking()` output requests shunt voltage, bus voltage,
-current and power. Pass pointers only for enabled channels in `SHUNT_BUS_CONT`
+current and power. Its floating-point fields retain the owner sample's
+whole-milliamp and whole-milliwatt rounding.
+Pass pointers only for enabled channels in `SHUNT_BUS_CONT`
 or `SHUNT_BUS_TRIG`. Disabled requests, other modes and missing required clocks
 return `INVALID_CONFIG` before I2C. Passing no outputs or an invalid explicit
 timeout returns `INVALID_PARAM`.

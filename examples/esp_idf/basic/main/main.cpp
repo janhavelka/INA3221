@@ -1615,6 +1615,15 @@ void runStressMix(int count) {
       {"busCh2", 0, 0},
       {"alerts", 0, 0},
   };
+  INA3221::Status firstError = INA3221::Status::Ok();
+  const auto record = [&firstError](OpStats& op, const INA3221::Status& st) {
+    if (st.ok()) {
+      ++op.ok;
+      return;
+    }
+    ++op.fail;
+    if (firstError.ok()) firstError = st;
+  };
   const uint32_t successBefore = device.totalSuccess();
   const uint32_t failBefore = device.totalFailures();
   const uint32_t start = nowMs();
@@ -1626,23 +1635,17 @@ void runStressMix(int count) {
         device.getChannelEnable(INA3221::Channel::CH2) ? &ch2 : nullptr;
     INA3221::ChannelMeasurement* p3 =
         device.getChannelEnable(INA3221::Channel::CH3) ? &ch3 : nullptr;
-    INA3221::Status st = device.readBlocking(p1, p2, p3);
-    st.ok() ? ++stats[0].ok : ++stats[0].fail;
+    record(stats[0], device.readBlocking(p1, p2, p3));
     uint16_t cfg = 0;
-    st = device.readConfig(cfg);
-    st.ok() ? ++stats[1].ok : ++stats[1].fail;
+    record(stats[1], device.readConfig(cfg));
     uint16_t mfg = 0;
-    st = device.readManufacturerId(mfg);
-    st.ok() ? ++stats[2].ok : ++stats[2].fail;
+    record(stats[2], device.readManufacturerId(mfg));
     float shunt = 0.0f;
-    st = device.readShuntVoltage(INA3221::Channel::CH1, shunt);
-    st.ok() ? ++stats[3].ok : ++stats[3].fail;
+    record(stats[3], device.readShuntVoltage(INA3221::Channel::CH1, shunt));
     float bus = 0.0f;
-    st = device.readBusVoltage(INA3221::Channel::CH2, bus);
-    st.ok() ? ++stats[4].ok : ++stats[4].fail;
+    record(stats[4], device.readBusVoltage(INA3221::Channel::CH2, bus));
     INA3221::AlertFlags flags;
-    st = device.readAlertFlags(flags);
-    st.ok() ? ++stats[5].ok : ++stats[5].fail;
+    record(stats[5], device.readAlertFlags(flags));
     vTaskDelay(pdMS_TO_TICKS(1));
   }
   const uint32_t elapsed = nowMs() - start;
@@ -1662,9 +1665,7 @@ void runStressMix(int count) {
   out("  Health delta: success +%lu failures +%lu\n",
       static_cast<unsigned long>(device.totalSuccess() - successBefore),
       static_cast<unsigned long>(device.totalFailures() - failBefore));
-  if (fail != 0U && hilCommandStatus == INA3221::Err::OK) {
-    hilCommandStatus = INA3221::Err::I2C_ERROR;
-  }
+  if (!firstError.ok()) printStatus(firstError);
 }
 
 INA3221::Status runOneOwnerSample(INA3221::JobResult& result) {

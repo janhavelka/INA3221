@@ -1712,86 +1712,40 @@ void runStressMix(int count) {
       {"alerts",       0, 0},
   };
   const int opCount = static_cast<int>(sizeof(stats) / sizeof(stats[0]));
+  INA3221::Status firstError = INA3221::Status::Ok();
   const uint32_t successBefore = device.totalSuccess();
   const uint32_t failBefore = device.totalFailures();
   const uint32_t startMs = millis();
 
   for (int i = 0; i < count; ++i) {
-    // readBlocking all channels
+    const auto record = [&firstError, i](OpStats& op, const INA3221::Status& st) {
+      if (st.ok()) {
+        ++op.ok;
+        return;
+      }
+      ++op.fail;
+      if (firstError.ok()) firstError = st;
+      if (verboseMode) {
+        Serial.printf("  [%d] %s failed: %s\n", i, op.name, errToStr(st.code));
+      }
+    };
+
     INA3221::ChannelMeasurement ch1, ch2, ch3;
     INA3221::ChannelMeasurement* p1 = device.getChannelEnable(INA3221::Channel::CH1) ? &ch1 : nullptr;
     INA3221::ChannelMeasurement* p2 = device.getChannelEnable(INA3221::Channel::CH2) ? &ch2 : nullptr;
     INA3221::ChannelMeasurement* p3 = device.getChannelEnable(INA3221::Channel::CH3) ? &ch3 : nullptr;
 
-    INA3221::Status st = device.readBlocking(p1, p2, p3);
-    if (st.ok()) {
-      stats[0].ok++;
-    } else {
-      stats[0].fail++;
-      if (verboseMode) {
-        Serial.printf("  [%d] %s failed: %s\n", i, stats[0].name, errToStr(st.code));
-      }
-    }
-
-    // Read config register
+    record(stats[0], device.readBlocking(p1, p2, p3));
     uint16_t cfg = 0;
-    st = device.readConfig(cfg);
-    if (st.ok()) {
-      stats[1].ok++;
-    } else {
-      stats[1].fail++;
-      if (verboseMode) {
-        Serial.printf("  [%d] %s failed: %s\n", i, stats[1].name, errToStr(st.code));
-      }
-    }
-
-    // Read manufacturer ID
+    record(stats[1], device.readConfig(cfg));
     uint16_t mfgId = 0;
-    st = device.readManufacturerId(mfgId);
-    if (st.ok()) {
-      stats[2].ok++;
-    } else {
-      stats[2].fail++;
-      if (verboseMode) {
-        Serial.printf("  [%d] %s failed: %s\n", i, stats[2].name, errToStr(st.code));
-      }
-    }
-
-    // Read individual channel shunt voltage
+    record(stats[2], device.readManufacturerId(mfgId));
     float shuntMv = 0.0f;
-    st = device.readShuntVoltage(INA3221::Channel::CH1, shuntMv);
-    if (st.ok()) {
-      stats[3].ok++;
-    } else {
-      stats[3].fail++;
-      if (verboseMode) {
-        Serial.printf("  [%d] %s failed: %s\n", i, stats[3].name, errToStr(st.code));
-      }
-    }
-
-    // Read individual channel bus voltage
+    record(stats[3], device.readShuntVoltage(INA3221::Channel::CH1, shuntMv));
     float busV = 0.0f;
-    st = device.readBusVoltage(INA3221::Channel::CH2, busV);
-    if (st.ok()) {
-      stats[4].ok++;
-    } else {
-      stats[4].fail++;
-      if (verboseMode) {
-        Serial.printf("  [%d] %s failed: %s\n", i, stats[4].name, errToStr(st.code));
-      }
-    }
-
-    // Read alert flags
+    record(stats[4], device.readBusVoltage(INA3221::Channel::CH2, busV));
     INA3221::AlertFlags flags;
-    st = device.readAlertFlags(flags);
-    if (st.ok()) {
-      stats[5].ok++;
-    } else {
-      stats[5].fail++;
-      if (verboseMode) {
-        Serial.printf("  [%d] %s failed: %s\n", i, stats[5].name, errToStr(st.code));
-      }
-    }
+    record(stats[5], device.readAlertFlags(flags));
   }
 
   const uint32_t elapsed = millis() - startMs;
@@ -1844,9 +1798,7 @@ void runStressMix(int count) {
                 cli::zeroGoodColor(failDelta),
                 static_cast<unsigned long>(failDelta),
                 LOG_COLOR_RESET);
-  if (failTotal > 0U && hilCommandStatus == INA3221::Err::OK) {
-    hilCommandStatus = INA3221::Err::I2C_ERROR;
-  }
+  if (!firstError.ok()) printStatus(firstError);
 }
 
 INA3221::Status runOneOwnerSample(INA3221::JobResult& result) {
