@@ -17,6 +17,11 @@ contains maintained integration guidance and the primary device datasheet.
 
 ## Audit record
 
+- [Finding-by-finding review](AUDIT_TRIAGE.md) filters all three reports as
+  of 2026-12-26. Two `readBlocking()` issues remain actionable. It also
+  separates the open tooling and hardware questions from driver defects.
+- [Functional audit](functional-audit-2026-12-25.md) records the three
+  December observations and the original proposed remedies.
 - [Retained branch review](RETAINED_BRANCH_AUDIT.md) inventories historical
   audit/port tips, reconciles their findings with the reviewed source, and records the
   PV contract resolution and remaining physical-qualification/timing questions.

@@ -1,5 +1,9 @@
 # INA3221 audit closeout
 
+The [2026-12-26 review](AUDIT_TRIAGE.md#august-code-audit-and-september-follow-ups)
+rechecked all 26 entries. None requires reopening. The December blocking
+timeout finding concerns a separate case from C1.
+
 The 2026-08-27 audit covered `3.1.0` at `9c18102`; independent reviews on
 2026-09-05 and 2026-09-08 closed **23 original findings and 3 follow-ups**.
 This consolidated record starts from clean, synchronized `main` at `8b89b4f`.
@@ -27,7 +31,7 @@ and [owner](../test/test_owner_operations.cpp) suites; implementations remain in
 | C2 | Typed setters blocked subsequent measurements: fixed. | Shared write/readback verification commits the candidate only after a matching Configuration read. | `test_typed_config_setter_requires_matching_readback`; 26 independent setter/read combinations. |
 | C3 | Stale legacy conversions blocked recovery: fixed. | Lifecycle/rebind admission discards legacy bookkeeping; sample jobs reject mixed ownership; `cancelConversion()` is bus-silent. | `test_legacy_conversion_can_be_cancelled_or_abandoned_for_recovery`, `test_successful_rebind_discards_active_legacy_conversion_bus_silently`. |
 | H1 | Legacy current direction was ignored: fixed. | Float current/power/channel readers apply the profile sign; `Config::direction` round-trips. | `test_float_measurement_helpers_apply_profile_direction`, `test_legacy_config_current_direction_round_trips_through_profile`; fractional-current checks on all channels. |
-| H2 | Sticky TCF prevented reporting its low level: fixed; original polarity claim rejected. | Retain the latest raw level and expose its inverse as `timingControlFault`; no second latch. | `test_owner_alert_events_are_retained_and_taken_exactly_by_owner`; HIL parser tests accept both complementary level/fault pairs. |
+| H2 | Fixed the sticky OR that hid a later low TCF. The original audit correctly identified low as the fault level. | Retain the latest raw level and expose its inverse as `timingControlFault`. The device already latches the fault. | `test_owner_alert_events_are_retained_and_taken_exactly_by_owner` and HIL parser tests for both complementary level/fault pairs. |
 | H3 | Failure classification confused callbacks with physical attempts: fixed within the adapter contract. | `_lastCallbackInvoked` distinguishes driver rejection; adapter-local validation explicitly promises no backend access. | `test_owner_interior_deadline_is_bus_silent_and_terminalizes_timed_out`; deadline-after-read reproduction gives `TIMED_OUT/NONE` without a write callback. |
 | H4 | Invalid summation reads returned stale values: fixed; freshness limitation documented. | Require shunt mode, selected channels, and verified alert state before I2C; changed selection still needs a completed cycle. | `test_shunt_sum_rejects_bus_only_modes_without_i2c`; empty-selection/unknown-state host checks and HIL `DATA-010B`/`DATA-010C`. |
 | H5 | Wire rejected divided deadlines as bus timeouts: fixed. | Reject unsupported bounds as `INVALID_CONFIG`; cap all Arduino owner budgets with `wireSafeTransferBudget()`. IDF keeps per-call timeouts. | `check_cli_contract.py`; actual helper passed 3,328,256 budget/deadline combinations plus boundary cases; HIL `OWNER-026A`. |
@@ -68,9 +72,9 @@ and [owner](../test/test_owner_operations.cpp) suites; implementations remain in
 - **H3:** callback invocation cannot reveal the adapter's internal transfer
   phase. Validation statuses require the adapter's bus-silent guarantee.
 - **M2/L6:** one verified alert register cannot prove all ten registers match.
-  Raw writes already exposed uncertainty, so the original "silent clobber"
-  framing was overstated. Observed drift must invalidate prior certainty even
-  if cancellation or a non-reaching write failure prevents repair.
+  The original L6 acknowledged that raw writes exposed uncertainty and proposed
+  using desired state as optional hardening. Observed drift must invalidate
+  prior certainty even if cancellation or a non-reaching write failure prevents repair.
 - **L7:** retained power-down is an intentional lifecycle contract, not a defect.
 - **M1 arithmetic:** raw `0x4FFB` needs 16.9 s typical / 18.6 s maximum, not
   1.24 s; the erroneous old 8 ms gate was real.

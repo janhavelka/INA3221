@@ -2,7 +2,11 @@
 
 2026-12-25 · [`main` at `365849e325c6`](https://github.com/janhavelka/INA3221/commit/365849e325c6ee4169fa15e4de4224b120aefc98)
 
-**3 confirmed functional bugs.**
+**2026-12-26 review — two actionable defects.** The
+[individual verdicts and reproductions](AUDIT_TRIAGE.md#december-functional-audit)
+retain #2, narrow #1 to explicit timeouts without a clock, and classify #3 as
+optional recovery policy. Each section opens with the current verdict,
+followed by the original observations, estimate and proposals.
 
 ## Scope and evidence
 
@@ -14,7 +18,11 @@ Compiled the production core with g++ in C++17 mode and a focused deterministic 
 
 ## 1. Blocking continuous reads can exceed the explicit overall timeout without a clock hook
 
-**Medium severity.** A host probe charged each successful callback its assigned budget and measured a combined 2 ms against a 1 ms limit. Each callback remains bounded. This affects the no-clock compatibility path.
+**Keep, low severity.** [The clocked control](AUDIT_TRIAGE.md#1-explicit-timeout-without-a-clock)
+stopped at the deadline. The defect requires a tight explicit timeout,
+multiple transfers and no clock hook.
+
+**Original estimate — medium.** A host probe charged each successful callback its assigned budget and measured a combined 2 ms against a 1 ms limit. Each callback remains bounded. This affects the no-clock compatibility path.
 
 [`src/INA3221.cpp:2327-2354`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L2327-L2354) · [`src/INA3221.cpp:825-845`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L825-L845) · [`src/INA3221.cpp:3454-3458`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L3454-L3458) · [`include/INA3221/INA3221.h:675-686`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/include/INA3221/INA3221.h#L675-L686) · [`include/INA3221/Config.h:174`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/include/INA3221/Config.h#L174)
 
@@ -28,7 +36,10 @@ Compiled the production core with g++ in C++17 mode and a focused deterministic 
 
 ## 2. Blocking reads return success and zeros for requested disabled channels
 
-**Medium severity.** The blocking wrapper overwrote a sentinel with zero and returned success for a disabled output. The staged API exposes channel validity, but the compatibility result has no such mask.
+**Keep, medium severity.** [Additional cases](AUDIT_TRIAGE.md#2-unavailable-measurements-reported-as-successful)
+show the same loss of validity for individual quantities and an out-of-range bus word.
+
+**Original estimate — medium.** The blocking wrapper overwrote a sentinel with zero and returned success for a disabled output. The staged API exposes channel validity, but the compatibility result has no such mask.
 
 [`include/INA3221/INA3221.h:24-30`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/include/INA3221/INA3221.h#L24-L30) · [`include/INA3221/INA3221.h:675-691`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/include/INA3221/INA3221.h#L675-L691) · [`src/INA3221.cpp:1588-1616`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L1588-L1616) · [`src/INA3221.cpp:2301-2306`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L2301-L2306) · [`src/INA3221.cpp:2366-2380`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L2366-L2380) · [`src/INA3221.cpp:107-125`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L107-L125)
 
@@ -42,7 +53,11 @@ Compiled the production core with g++ in C++17 mode and a focused deterministic 
 
 ## 3. Failed identity verification during recovery leaves sampling enabled
 
-**Medium severity.** A host probe returned a die-ID mismatch and then admitted another sample without rechecking identity. The caller sees the recovery error. The mismatched read alone cannot establish that the physical device was replaced.
+**Optional hardening.** [The admission contract](AUDIT_TRIAGE.md#3-sampling-after-an-identity-mismatch)
+leaves this decision to the application. The proposed lockout and test below
+would require a new policy.
+
+**Original estimate — medium.** A host probe returned a die-ID mismatch and then admitted another sample without rechecking identity. The caller sees the recovery error. The mismatched read alone cannot establish that the physical device was replaced.
 
 [`src/INA3221.cpp:1305-1338`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L1305-L1338) · [`src/INA3221.cpp:1063-1101`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L1063-L1101) · [`src/INA3221.cpp:774-799`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L774-L799) · [`src/INA3221.cpp:1103-1137`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L1103-L1137) · [`README.md:291-304`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/README.md#L291-L304) · [`test/test_basic.cpp:614-628`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/test/test_basic.cpp#L614-L628)
 

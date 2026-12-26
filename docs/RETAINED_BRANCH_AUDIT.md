@@ -1,5 +1,10 @@
 # Retained branch review
 
+The [2026-12-26 review](AUDIT_TRIAGE.md#may-exploration) rechecked all
+18 exploration findings and [three follow-ups](AUDIT_TRIAGE.md#retained-branch-follow-ups).
+L3 remains a gap in automated checks. The branch counts and validation
+history below describe the original review.
+
 Reviewed on 2026-10-23 against `main` at
 `e45622dbaa5bb0b3151d980f30a1b6ea1cdb1a1b`. Origin was fetched, main matched
 `origin/main`, and the initial worktree was clean. This was the newest active
@@ -58,7 +63,7 @@ are for the reviewed main snapshot; named functions/tests are stable anchors.
 | Original finding | Current disposition | Evidence on main |
 | --- | --- | --- |
 | H1: readiness silently consumes alert evidence | Implemented. Every consuming read retains CF/SF/WF/CVRF evidence; peek/take and uncertainty are explicit, including raw reads and verifier reads. | `src/INA3221.cpp:871` alert retention; `README.md:256`; tests `test_typed_mask_enable_setters_preserve_observed_conversion_ready`, `test_raw_mask_enable_read_preserves_observed_conversion_ready`, `test_owner_alert_events_are_retained_and_taken_exactly_by_owner`. Later closeout F1 covers the once-missed paths. |
-| H2: initialization always disables TC | Original blanket claim is corrected. The owner engine conditionally writes configuration; TC depends on whether/when a write occurs. Current README explicitly warns about sequence timing and exposes latest raw TCF plus inverted fault. No automatic TC-preserve workflow is promised. | `README.md:265`; `docs/CODE_AUDIT.md` H2 correction; `src/INA3221.cpp:877`. TC-dependent products still need a controlled reset/startup sequence and physical test. |
+| H2 — initialization can disable TC | The original `begin()` wrote Configuration after probing. An early write can interrupt TC sequencing. The current owner engine skips matching writes and the README explains the remaining timing condition. | [TC guidance](../README.md#alert-evidence-and-configuration-certainty), `_pollProfileJob()` and `_retainMaskEnable()`. TC-dependent products still need a controlled reset/startup sequence and physical test. |
 | H3: raw/incomplete power-valid support | Resolved as a documentation contract in PV-1 below. Ordered bounded millivolt windows and full profile verification already existed; board/mode/freshness qualification is now explicit. | `_validateProfile()`, `validatePowerValidWindow()`, PV setters; [Power-valid integration](../README.md#power-valid-integration) and public API notes. |
 | H4: reset/recovery loses thresholds | Implemented with a stronger explicit contract. Complete desired profile retains all managed alert/PV limits; reset marks certainty dirty and reconcile/recover reapplies it. Reset itself is not silently treated as a completed replay. | `src/INA3221.cpp:1003` (`_desiredRegister`), `:2617` reset; tests `test_owner_initialize_full_profile_exact_sequence_and_verification`, `test_owner_apply_profile_failure_at_every_transfer_stage`, `test_raw_reset_updates_both_profile_certainty_families`. |
 | H5: averaging multiplier may delay CVRF unnecessarily | Current design deliberately uses a conservative maximum cycle multiplied by averaging and validates deadline admission. Do not implement the old proposed scan-only gate without evidence. The relationship between earliest CVRF and the conservative gate is still worth measuring: TIM-1 below. | `src/INA3221.cpp:252` (`maximumCycleTimeUs`); `README.md:360`; `test_owner_wait_uses_maximum_timing_and_crosses_uint32_boundary_without_io`; current hardware ledger does not qualify the expanded suite. |
@@ -74,7 +79,7 @@ are for the reviewed main snapshot; named functions/tests are stable anchors.
 | M10: simplistic fake | Implemented: scripted address/shape/timeout assertions, queued failures, read-clear behavior and per-stage fault/cancellation matrices. | `test/support/ScriptedTransport.h`; `test/test_owner_operations.cpp:448`, `:765`, `:1989`. |
 | L1: board safety guidance | PV-1 adds unused-input wiring and VPU/PV electrical-rating guidance beside the existing Kelvin/shunt guidance. Actual board qualification remains the consumer's responsibility. | [Power-valid integration](../README.md#power-valid-integration); bundled datasheet sections 6.1/6.3/6.5 and 7.3.2.3. |
 | L2: raw value ambiguity | Public raw methods identify datasheet-format register values; fixed-unit production results avoid count/word ambiguity. | Public header raw-read/encode contracts; README sample units. |
-| L3: narrow static guard | Expanded and later hardened against lexical bypasses. Remains lexical, not a preprocessor or whole-program analysis. | `tools/check_core_timing_guard.py`; later closeout F2. |
+| L3 — narrow static guard | Partially addressed. F2 hardened parsing of timing calls. Broader framework and heap checks remain outside this guard. | [Guard scope and probe results](AUDIT_TRIAGE.md#may-exploration), `tools/check_core_timing_guard.py`. |
 
 The prompt set also proposed optional SMBus alert-response support, a
 TC-preserving lifecycle, and a current-summation helper. No implementation of
