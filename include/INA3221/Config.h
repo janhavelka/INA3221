@@ -50,13 +50,15 @@ using I2cWriteReadFn = Status (*)(uint8_t addr, const uint8_t* txData, size_t tx
 /// @brief Optional monotonic millisecond timestamp callback.
 /// @param user User context pointer passed through from TransportConfig or Config
 /// @return Current monotonic milliseconds
-/// @note Framework-neutral builds do not call platform time APIs; if unset,
-/// health timestamps use 0 and blocking helpers cannot advance from wall time.
+/// @note Required for explicit readBlocking() timeouts and all triggered
+/// blocking reads. Without this hook, health timestamps and automatic
+/// continuous blocking capture times are zero. Owner jobs use PollContext.
 using NowMsFn = uint32_t (*)(void* user);
 
 /// @brief Optional cooperative yield callback.
 /// @param user User context pointer passed through from TransportConfig or Config
 /// @note If unset, no scheduler/yield API is called by the driver core.
+/// Keep the callback bounded. The driver cannot preempt a yield.
 using YieldFn = void (*)(void* user);
 
 /// @brief Averaging mode (number of samples for recursive averaging).
@@ -171,7 +173,7 @@ struct TransportConfig {
   I2cWriteFn i2cWrite = nullptr; ///< Required single-attempt write callback
   I2cWriteReadFn i2cWriteRead = nullptr; ///< Required single-attempt combined callback
   void* i2cUser = nullptr; ///< Opaque context passed to I2C callbacks
-  NowMsFn nowMs = nullptr; ///< Optional legacy monotonic-clock callback
+  NowMsFn nowMs = nullptr; ///< Legacy clock. See NowMsFn for blocking-read requirements.
   YieldFn cooperativeYield = nullptr; ///< Optional legacy blocking-helper yield callback
   void* timeUser = nullptr; ///< Opaque context passed to timing callbacks
   uint32_t defaultTransferTimeoutMs = 50; ///< Required non-zero per-attempt ceiling
@@ -188,7 +190,7 @@ struct Config {
   void* i2cUser = nullptr; ///< Opaque context passed to I2C callbacks
 
   // === Timing Hooks (optional) ===
-  NowMsFn nowMs = nullptr;                 ///< Optional monotonic millisecond source
+  NowMsFn nowMs = nullptr;                 ///< See NowMsFn for blocking-read requirements.
   YieldFn cooperativeYield = nullptr;      ///< Optional cooperative scheduler hint
   void* timeUser = nullptr;                ///< User context for timing hooks
 

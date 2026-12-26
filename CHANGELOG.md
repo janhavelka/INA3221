@@ -7,8 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `readBlocking()` now publishes all requested measurements together and
+  leaves every output unchanged on error. Requested bus readings outside
+  0–26 V return `OUT_OF_RANGE` and missing required data returns `NO_RESULT`.
+- Prevented an explicit blocking timeout from being reused for each transfer
+  when no clock was configured.
+
 ### Changed
 
+- `readBlocking()` requires enabled channels and a combined shunt/bus mode.
+  Supply `nowMs` for explicit timeouts and all triggered reads. Violations
+  return `INVALID_CONFIG` before I2C. Automatic continuous reads still work
+  without a clock. Use owner jobs and `SampleBatch` validity masks for
+  partial data.
+- Extended the core guard to check direct Arduino and ESP-IDF dependencies
+  and common allocation constructs. Documented equal-shunt requirements
+  for total current and application policy after an identity mismatch.
 - Consolidated earlier development notes into the first published release
   that included them; release comparisons now use published tags only.
 - Completed the power-valid integration contract and public API notes: PVF

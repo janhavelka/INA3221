@@ -24,6 +24,10 @@ constexpr uint16_t kDestructiveAlertEvents =
     cmd::MASK_WF1 | cmd::MASK_WF2 | cmd::MASK_WF3 | cmd::MASK_CVRF;
 constexpr uint32_t kMaximumBusMilliVolts = 26000;
 
+bool isBusVoltageInRange(int32_t milliVolts) {
+  return milliVolts >= 0 && milliVolts <= static_cast<int32_t>(kMaximumBusMilliVolts);
+}
+
 bool isValidChannel(Channel ch) {
   return static_cast<uint8_t>(ch) <= static_cast<uint8_t>(Channel::CH3);
 }
@@ -463,8 +467,7 @@ Status INA3221::convertRawChannel(uint16_t shuntRaw, uint16_t busRaw,
   if ((requestedRawQuantities & busBit) != 0U) {
     Status st = decodeBusMilliVolts(busRaw, out.busMilliVolts);
     if (!st.ok()) return st;
-    if (out.busMilliVolts >= 0 &&
-        out.busMilliVolts <= static_cast<int32_t>(kMaximumBusMilliVolts)) {
+    if (isBusVoltageInRange(out.busMilliVolts)) {
       out.validQuantities |= busBit;
     }
   }
@@ -2304,42 +2307,42 @@ Status INA3221::readBlocking(ChannelMeasurement* ch1,
   if (ch1 == nullptr && ch2 == nullptr && ch3 == nullptr) {
     return Status::Error(Err::INVALID_PARAM, "At least one output channel is required");
   }
-  if (timeoutMs == AUTO_BLOCKING_TIMEOUT_MS) {
-    const JobKind kind = _isContinuousMode()
-                             ? JobKind::CONTINUOUS_SAMPLE
-                             : JobKind::TRIGGERED_SAMPLE;
-    const Mode sampleMode = _isTriggeredMode() ? _profile.mode
-                                                : Mode::SHUNT_BUS_TRIG;
+  const bool automatic = timeoutMs == AUTO_BLOCKING_TIMEOUT_MS;
+  if (!automatic && (timeoutMs == 0U || timeoutMs > static_cast<uint32_t>(INT32_MAX))) {
+    return Status::Error(Err::INVALID_PARAM, "Invalid blocking timeout");
+  }
+  Status st = _requireNoOwnerJob();
+  if (!st.ok()) return st;
+
+  // ChannelMeasurement cannot represent a disabled or partial channel.
+  ChannelMeasurement* const outputs[] = {ch1, ch2, ch3};
+  for (uint8_t i = 0; i < 3U; ++i) {
+    if (outputs[i] == nullptr) continue;
+    st = validateMeasurementRead(_profile, _initialized, static_cast<Channel>(i), true, true);
+    if (!st.ok()) return st;
+  }
+
+  const bool triggered = _isTriggeredMode();
+  if (_transport.nowMs == nullptr && (!automatic || triggered)) {
+    return Status::Error(Err::INVALID_CONFIG,
+                         "Explicit timeout or triggered read requires a monotonic clock");
+  }
+  if (automatic) {
+    const JobKind kind = triggered ? JobKind::TRIGGERED_SAMPLE
+                                   : JobKind::CONTINUOUS_SAMPLE;
     uint64_t durationMs = 0;
-    Status durationStatus =
-        _compatibilityDurationMs(kind, _profile, sampleMode, durationMs);
-    if (!durationStatus.ok()) return durationStatus;
+    st = _compatibilityDurationMs(kind, _profile, _profile.mode, durationMs);
+    if (!st.ok()) return st;
     if (durationMs == 0U || durationMs > static_cast<uint64_t>(INT32_MAX)) {
       return Status::Error(Err::ARITHMETIC_OVERFLOW,
                            "Derived blocking timeout out of range");
     }
     timeoutMs = static_cast<uint32_t>(durationMs);
   }
-  if (timeoutMs > static_cast<uint32_t>(INT32_MAX)) {
-    return Status::Error(Err::INVALID_PARAM, "Timeout too large");
-  }
-
-  Status available = _requireNoOwnerJob();
-  if (!available.ok()) return available;
-  if (_transport.nowMs == nullptr && _isTriggeredMode()) {
-    return Status::Error(Err::INVALID_CONFIG,
-                         "Blocking triggered sample requires monotonic time hook");
-  }
-  if (timeoutMs == 0U) {
-    return Status::Error(Err::INVALID_PARAM, "Timeout must be non-zero");
-  }
   const uint32_t startMs = _nowMs();
   const uint64_t deadlineMs = static_cast<uint64_t>(startMs) + timeoutMs;
-  Status st = _isContinuousMode()
-                  ? startContinuousSample(UINT32_MAX - 5U, deadlineMs, false)
-                  : startTriggeredSample(_isTriggeredMode() ? _profile.mode
-                                                            : Mode::SHUNT_BUS_TRIG,
-                                           UINT32_MAX - 5U, deadlineMs);
+  st = triggered ? startTriggeredSample(_profile.mode, UINT32_MAX - 5U, deadlineMs)
+                 : startContinuousSample(UINT32_MAX - 5U, deadlineMs, false);
   if (!st.inProgress()) return st;
   uint32_t lastElapsed = 0;
   uint32_t stalledSpins = 0;
@@ -2366,17 +2369,35 @@ Status INA3221::readBlocking(ChannelMeasurement* ch1,
   Status take = takeJobResult(result);
   if (!take.ok()) return take;
   if (!result.status.ok()) return result.status;
-  auto copyChannel = [&result](uint8_t index, ChannelMeasurement* output) {
-    if (output == nullptr) return;
-    const FixedChannelReading& input = result.sample.channels[index];
+  if (!result.sampleValid) return Status::Error(Err::NO_RESULT, "No committed sample");
+
+  // Validate the entire request before publishing any output. The owner
+  // retains the batch and its validity masks even if this view rejects it.
+  static constexpr QuantityMask REQUIRED_QUANTITIES =
+      static_cast<QuantityMask>(Quantity::SHUNT) | static_cast<QuantityMask>(Quantity::BUS) |
+      static_cast<QuantityMask>(Quantity::CURRENT) | static_cast<QuantityMask>(Quantity::POWER);
+  const SampleBatch& sample = result.sample;
+  for (uint8_t i = 0; i < 3U; ++i) {
+    if (outputs[i] == nullptr) continue;
+    const ChannelMask bit = static_cast<ChannelMask>(1U << i);
+    const FixedChannelReading& input = sample.channels[i];
+    if (!isBusVoltageInRange(input.busMilliVolts)) {
+      return Status::Error(Err::OUT_OF_RANGE, "Bus voltage out of range", input.busMilliVolts);
+    }
+    if ((sample.enabledChannels & bit) == 0U || (sample.validChannels & bit) == 0U ||
+        (input.validQuantities & REQUIRED_QUANTITIES) != REQUIRED_QUANTITIES) {
+      return Status::Error(Err::NO_RESULT, "Incomplete channel measurement");
+    }
+  }
+  for (uint8_t i = 0; i < 3U; ++i) {
+    ChannelMeasurement* output = outputs[i];
+    if (output == nullptr) continue;
+    const FixedChannelReading& input = sample.channels[i];
     output->shuntVoltage_mV = static_cast<float>(input.shuntMicroVolts) / 1000.0f;
     output->busVoltage_V = static_cast<float>(input.busMilliVolts) / 1000.0f;
     output->current_mA = static_cast<float>(input.currentMilliAmps);
     output->power_mW = static_cast<float>(input.powerMilliWatts);
-  };
-  copyChannel(0U, ch1);
-  copyChannel(1U, ch2);
-  copyChannel(2U, ch3);
+  }
   return Status::Ok();
 }
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Check direct core includes and tokens without expanding macros or resolving aliases."""
+
 from __future__ import annotations
 
 import pathlib
@@ -15,9 +17,22 @@ FORBIDDEN_CALLS = {
     "delay": re.compile(r"\bdelay\s*\("),
     "delayMicroseconds": re.compile(r"\bdelayMicroseconds\s*\("),
     "yield": re.compile(r"\byield\s*\("),
+    "malloc": re.compile(r"\bmalloc\s*\("),
+    "calloc": re.compile(r"\bcalloc\s*\("),
+    "realloc": re.compile(r"\brealloc\s*\("),
+}
+FORBIDDEN_USAGE = {
+    **FORBIDDEN_CALLS,
+    "String": re.compile(r"\bString\b"),
+    "Serial": re.compile(r"\bSerial\b"),
+    "TwoWire": re.compile(r"\bTwoWire\b"),
+    "new": re.compile(r"\bnew\b"),
+    "std::vector": re.compile(r"\bstd\s*::\s*vector\b"),
+    "std::string": re.compile(r"\bstd\s*::\s*string\b"),
 }
 
-INCLUDE_ARDUINO_RE = re.compile(r'^\s*#\s*include\s*[<\"]Arduino\.h[>\"]', re.MULTILINE)
+INCLUDE_PREFIX_RE = re.compile(r"\s*#\s*include\s*")
+HEADER_RE = re.compile(r'<([^>\n]+)>|"([^"\n]+)"')
 RAW_STRING_START_RE = re.compile(
     r'(?:u8|u|U|L)?R"(?P<delimiter>[^ ()\\\t\r\n]{0,16})\('
 )
@@ -40,8 +55,9 @@ def _quoted_literal_end(text: str, start: int, quote: str) -> int:
             cursor += 1
     return len(text)
 
-def strip_non_code(text: str) -> str:
-    """Scan C++ lexical text; this does not expand macros or evaluate directives."""
+
+def strip_non_code(text: str, headers: list[str] | None = None) -> str:
+    """Mask comments, literals and direct headers without evaluating directives."""
     # Phase-2 line splicing joins identifiers and comment delimiters. Remember
     # the joins: a raw-string terminator may not be manufactured by a splice,
     # because C++ preserves physical backslash/newline pairs inside raw bodies.
@@ -53,6 +69,7 @@ def strip_non_code(text: str) -> str:
         splice_positions.add(length)
     text = "".join(parts)
     output: list[str] = []
+    line_start = 0
     cursor = 0
     while cursor < len(text):
         if text.startswith("//", cursor):
@@ -68,6 +85,20 @@ def strip_non_code(text: str) -> str:
             output.append(_blank_non_code(text[cursor:end]))
             cursor = end
             continue
+
+        # Inspect the logical directive after splicing and masking comments.
+        # Capture quoted operands before literal masking, and keep header names
+        # such as <new> out of the token checks.
+        if text[cursor] in '<"' and INCLUDE_PREFIX_RE.fullmatch(
+            "".join(output[line_start:])
+        ):
+            header = HEADER_RE.match(text, cursor)
+            if header:
+                if headers is not None:
+                    headers.append(header.group(1) or header.group(2))
+                output.append(_blank_non_code(header.group()))
+                cursor = header.end()
+                continue
 
         raw = RAW_STRING_START_RE.match(text, cursor)
         at_token_start = cursor == 0 or not (
@@ -104,6 +135,8 @@ def strip_non_code(text: str) -> str:
             continue
 
         output.append(text[cursor])
+        if text[cursor] == "\n":
+            line_start = len(output)
         cursor += 1
     return "".join(output)
 
@@ -174,6 +207,62 @@ def verify_strip_non_code() -> None:
             raise RuntimeError(f"strip_non_code hidden {name} self-test failed")
 
 
+def find_violations(text: str) -> dict[str, int]:
+    headers: list[str] = []
+    code = strip_non_code(text.removeprefix("\ufeff"), headers)
+    violations: dict[str, int] = {}
+    for name, pattern in FORBIDDEN_USAGE.items():
+        count = len(pattern.findall(code))
+        if count:
+            violations[name] = count
+    for header in headers:
+        if header in ("Arduino.h", "Wire.h") or header.startswith(("driver/", "freertos/")):
+            rule = f"#include {header}"
+            violations[rule] = violations.get(rule, 0) + 1
+    return violations
+
+
+def verify_guard() -> None:
+    for header in ("Arduino.h", "Wire.h", "driver/i2c_master.h", "freertos/task.h"):
+        for operand in (f'"{header}"', f"<{header}>"):
+            for prefix in ("#include ", "\ufeff#include", " /* x */ # /**/ inc\\\nlude\t/**/ "):
+                if find_violations(prefix + operand) != {f"#include {header}": 1}:
+                    raise RuntimeError(f"guard missed include {prefix + operand!r}")
+
+    positive = {
+        "millis": "auto ms = millis();",
+        "micros": "auto us = micros();",
+        "delay": "delay(1);",
+        "delayMicroseconds": "delayMicroseconds(2);",
+        "yield": "yield();",
+        "String": "String text;",
+        "Serial": 'auto text = "String"; Serial.println();',
+        "TwoWire": "Two\\\nWire wire;",
+        "new": "auto p = new int[4];",
+        "malloc": "auto p = std::malloc /* bytes */ (8);",
+        "calloc": "auto p = calloc(4, 2);",
+        "realloc": "p = ::realloc(p, 16);",
+        "std::vector": "std /* gap */ :: vector<int> v;",
+        "std::string": "std::str\\\ning s;",
+    }
+    for rule, snippet in positive.items():
+        if find_violations(snippet) != {rule: 1}:
+            raise RuntimeError(f"guard missed {rule} in {snippet!r}")
+
+    allowed = (
+        '#include <new>\n#include "driver_tools.h"\n'
+        'void f() = delete; std::string_view view; int newValue;\n'
+        'MyString s; SerialPort port; TwoWires w; my_malloc(4);\n'
+        '/** String new malloc(4)\n#include <Arduino.h>\n */\n'
+        '// continued \\\n#include "Wire.h"\n'
+        'auto s = "new String" u8"std::string";\n'
+        'auto t = LR"tag(Serial\n#include <driver/i2c_master.h>\n)tag";\n'
+    )
+    violations = find_violations(allowed)
+    if violations:
+        raise RuntimeError(f"guard false positives: {violations}")
+
+
 def collect_sources() -> list[pathlib.Path]:
     files: list[pathlib.Path] = []
     for dirname in SCAN_DIRS:
@@ -188,33 +277,14 @@ def collect_sources() -> list[pathlib.Path]:
 
 def main() -> int:
     verify_strip_non_code()
-    observed_calls: dict[str, dict[str, int]] = {}
-    observed_includes: dict[str, int] = {}
-
-    for path in collect_sources():
-        rel = path.relative_to(ROOT).as_posix()
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        code = strip_non_code(raw)
-
-        call_counts: dict[str, int] = {}
-        for call_name, pattern in FORBIDDEN_CALLS.items():
-            count = len(pattern.findall(code))
-            if count > 0:
-                call_counts[call_name] = count
-        if call_counts:
-            observed_calls[rel] = call_counts
-
-        include_count = len(INCLUDE_ARDUINO_RE.findall(raw))
-        if include_count > 0:
-            observed_includes[rel] = include_count
-
+    verify_guard()
     errors: list[str] = []
-
-    for rel, counts in observed_calls.items():
-        errors.append(f"forbidden timing calls in core file: {rel} -> {counts}")
-
-    for rel, count in observed_includes.items():
-        errors.append(f"Arduino include in core file: {rel} -> {count}")
+    for path in collect_sources():
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        violations = find_violations(raw)
+        if violations:
+            rel = path.relative_to(ROOT).as_posix()
+            errors.append(f"forbidden core usage in {rel}: {violations}")
 
     if errors:
         print("Core timing guard FAILED:")

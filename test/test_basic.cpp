@@ -30,6 +30,10 @@ struct FakeBus {
   uint32_t writeCalls = 0;
   uint32_t readCalls = 0;
   uint32_t maskReadCalls = 0;
+  uint32_t failReadCall = 0;
+  bool chargeReadTimeout = false;
+  uint32_t chargedMs = 0;
+  uint32_t readTimeouts[6] = {};
   uint32_t yieldCalls = 0;
   uint32_t advanceOnYieldMs = 0;
   uint32_t yieldsPerAdvance = 1;
@@ -102,10 +106,11 @@ Status fakeWrite(uint8_t, const uint8_t* data, size_t len, uint32_t, void* user)
 }
 
 Status fakeWriteRead(uint8_t, const uint8_t* txData, size_t txLen, uint8_t* rxData,
-                     size_t rxLen, uint32_t, void* user) {
+                     size_t rxLen, uint32_t timeoutMs, void* user) {
   FakeBus* bus = static_cast<FakeBus*>(user);
   bus->readCalls++;
-  if (!bus->readStatus.ok()) {
+  if (!bus->readStatus.ok() &&
+      (bus->failReadCall == 0U || bus->readCalls == bus->failReadCall)) {
     return bus->readStatus;
   }
   if (txData == nullptr || txLen == 0 || (rxLen > 0 && rxData == nullptr)) {
@@ -114,6 +119,10 @@ Status fakeWriteRead(uint8_t, const uint8_t* txData, size_t txLen, uint8_t* rxDa
   // Return register-specific data based on register address
   uint8_t reg = txData[0];
   bus->lastReadReg = reg;
+  if (bus->chargeReadTimeout) {
+    if (bus->readRegCount < 6U) bus->readTimeouts[bus->readRegCount] = timeoutMs;
+    bus->chargedMs += timeoutMs;
+  }
   if (bus->readRegCount < sizeof(bus->readRegs)) {
     bus->readRegs[bus->readRegCount++] = reg;
   }
@@ -140,7 +149,8 @@ Status fakeWriteRead(uint8_t, const uint8_t* txData, size_t txLen, uint8_t* rxDa
 }
 
 uint32_t fakeNowMs(void* user) {
-  return static_cast<FakeBus*>(user)->nowMs;
+  const FakeBus* bus = static_cast<FakeBus*>(user);
+  return bus->nowMs + bus->chargedMs;
 }
 
 void fakeYield(void* user) {
@@ -2204,6 +2214,291 @@ void test_tick_status_propagates_i2c_error_after_delay_gate() {
                           static_cast<uint8_t>(dev.lastError().code));
 }
 
+namespace {
+
+constexpr ChannelMeasurement kSentinel = {-11.0f, -22.0f, -33.0f, -44.0f};
+constexpr QuantityMask kShuntAndCurrent =
+    static_cast<QuantityMask>(Quantity::SHUNT) | static_cast<QuantityMask>(Quantity::CURRENT);
+
+Config blockingConfig(FakeBus& bus, Mode mode = Mode::SHUNT_BUS_CONT) {
+  Config cfg = makeConfig(bus);
+  cfg.ch2Enable = false;
+  cfg.ch3Enable = false;
+  cfg.mode = mode;
+  if (mode == Mode::SHUNT_BUS_TRIG) bus.advanceOnYieldMs = 1U;
+  return cfg;
+}
+
+void assertMeasurement(const ChannelMeasurement& expected, const ChannelMeasurement& actual) {
+  TEST_ASSERT_EQUAL_FLOAT(expected.shuntVoltage_mV, actual.shuntVoltage_mV);
+  TEST_ASSERT_EQUAL_FLOAT(expected.busVoltage_V, actual.busVoltage_V);
+  TEST_ASSERT_EQUAL_FLOAT(expected.current_mA, actual.current_mA);
+  TEST_ASSERT_EQUAL_FLOAT(expected.power_mW, actual.power_mW);
+}
+
+void assertBlockingRejected(INA3221::INA3221& dev, FakeBus& bus, Err expected,
+                            ChannelMask requested = CHANNEL_1,
+                            uint32_t timeoutMs = INA3221::INA3221::AUTO_BLOCKING_TIMEOUT_MS) {
+  ChannelMeasurement ch1 = kSentinel;
+  ChannelMeasurement ch2 = kSentinel;
+  const uint32_t reads = bus.readCalls;
+  const uint32_t writes = bus.writeCalls;
+  const uint32_t maskReads = bus.maskReadCalls;
+  const uint32_t successes = dev.totalSuccess();
+  const uint32_t failures = dev.totalFailures();
+  const Status st = dev.readBlocking((requested & CHANNEL_1) ? &ch1 : nullptr,
+                                     (requested & CHANNEL_2) ? &ch2 : nullptr,
+                                     nullptr, timeoutMs);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(expected), static_cast<uint8_t>(st.code));
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+  TEST_ASSERT_EQUAL_UINT32(maskReads, bus.maskReadCalls);
+  TEST_ASSERT_EQUAL_UINT32(successes, dev.totalSuccess());
+  TEST_ASSERT_EQUAL_UINT32(failures, dev.totalFailures());
+  assertMeasurement(kSentinel, ch1);
+  assertMeasurement(kSentinel, ch2);
+}
+
+}  // namespace
+
+void test_read_blocking_explicit_deadline_requires_clock() {
+  for (bool allChannels : {false, true}) {
+    FakeBus bus;
+    INA3221::INA3221 dev;
+    Config cfg = blockingConfig(bus);
+    cfg.ch2Enable = cfg.ch3Enable = allChannels;
+    cfg.nowMs = nullptr;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    bus.clearReadLog();
+    bus.chargeReadTimeout = true;
+    assertBlockingRejected(dev, bus, Err::INVALID_CONFIG, CHANNEL_1, 1U);
+    assertBlockingRejected(dev, bus, Err::INVALID_CONFIG, CHANNEL_1, 100U);
+    TEST_ASSERT_EQUAL_UINT32(0U, bus.chargedMs);
+    assertBlockingRejected(dev, bus, Err::INVALID_PARAM, CHANNEL_1, 0U);
+    assertBlockingRejected(dev, bus, Err::INVALID_PARAM, CHANNEL_1, INT32_MAX + 1U);
+  }
+}
+
+void test_read_blocking_automatic_clockless_continuous_only() {
+  FakeBus bus;
+  INA3221::INA3221 dev;
+  Config cfg = blockingConfig(bus);
+  cfg.nowMs = nullptr;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  ChannelMeasurement m = kSentinel;
+  TEST_ASSERT_TRUE(dev.readBlocking(&m).ok());
+  assertMeasurement(ChannelMeasurement{}, m);
+  TEST_ASSERT_TRUE(dev.readBlocking(&m, nullptr, nullptr,
+                                   INA3221::INA3221::AUTO_BLOCKING_TIMEOUT_MS).ok());
+  SampleBatch batch{};
+  TEST_ASSERT_TRUE(dev.peekLastSample(batch).ok());
+  TEST_ASSERT_EQUAL_UINT64(0U, batch.captureUptimeMs);
+  dev.end();
+  cfg.mode = Mode::SHUNT_BUS_TRIG;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  assertBlockingRejected(dev, bus, Err::INVALID_CONFIG);
+  const uint32_t reads = bus.readCalls;
+  const uint32_t writes = bus.writeCalls;
+  const uint32_t maskReads = bus.maskReadCalls;
+  m = kSentinel;
+  TEST_ASSERT_TRUE(dev.readBlocking(&m).code == Err::INVALID_CONFIG);
+  assertMeasurement(kSentinel, m);
+  TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+  TEST_ASSERT_EQUAL_UINT32(maskReads, bus.maskReadCalls);
+  assertBlockingRejected(dev, bus, Err::INVALID_CONFIG, CHANNEL_1, 100U);
+  assertBlockingRejected(dev, bus, Err::INVALID_PARAM, CHANNEL_1, 0U);
+}
+
+void test_read_blocking_elapsed_budget_stops_before_second_read() {
+  FakeBus bus;
+  INA3221::INA3221 dev;
+  TEST_ASSERT_TRUE(dev.begin(blockingConfig(bus)).ok());
+  bus.clearReadLog();
+  bus.chargeReadTimeout = true;
+  ChannelMeasurement m = kSentinel;
+  const Status st = dev.readBlocking(&m, nullptr, nullptr, 1U);
+  TEST_ASSERT_TRUE(st.code == Err::DEADLINE_EXPIRED);
+  TEST_ASSERT_EQUAL_UINT8(1U, bus.readRegCount);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_CH1_SHUNT, bus.readRegs[0]);
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.readTimeouts[0]);
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.chargedMs);
+  assertMeasurement(kSentinel, m);
+
+  TEST_ASSERT_TRUE(dev.readBlocking(&m, nullptr, nullptr, INT32_MAX).ok());
+  TEST_ASSERT_EQUAL_UINT8(3U, bus.readRegCount);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_CH1_BUS, bus.readRegs[2]);
+  TEST_ASSERT_EQUAL_UINT32(10U, bus.readTimeouts[1]);
+  TEST_ASSERT_EQUAL_UINT32(10U, bus.readTimeouts[2]);
+  TEST_ASSERT_EQUAL_UINT32(21U, bus.chargedMs);
+}
+
+void test_read_blocking_disabled_requests_are_bus_silent() {
+  for (Mode mode : {Mode::SHUNT_BUS_CONT, Mode::SHUNT_BUS_TRIG}) {
+    FakeBus bus;
+    INA3221::INA3221 dev;
+    TEST_ASSERT_TRUE(dev.begin(blockingConfig(bus, mode)).ok());
+    assertBlockingRejected(dev, bus, Err::INVALID_CONFIG, CHANNEL_2);
+    assertBlockingRejected(dev, bus, Err::INVALID_CONFIG, CHANNEL_1 | CHANNEL_2);
+    SampleBatch batch{};
+    TEST_ASSERT_TRUE(dev.peekLastSample(batch).code == Err::NO_RESULT);
+  }
+}
+
+void test_read_blocking_requires_both_quantities_without_restricting_owner() {
+  for (Mode mode : {Mode::SHUNT_CONT, Mode::BUS_CONT, Mode::SHUNT_TRIG,
+                    Mode::BUS_TRIG, Mode::POWER_DOWN, Mode::POWER_DOWN_ALT}) {
+    FakeBus bus;
+    INA3221::INA3221 dev;
+    TEST_ASSERT_TRUE(dev.begin(blockingConfig(bus, mode)).ok());
+    assertBlockingRejected(dev, bus, Err::INVALID_CONFIG);
+    if (mode == Mode::POWER_DOWN || mode == Mode::POWER_DOWN_ALT) continue;
+
+    const bool triggered = mode == Mode::SHUNT_TRIG || mode == Mode::BUS_TRIG;
+    const bool shunt = mode == Mode::SHUNT_CONT || mode == Mode::SHUNT_TRIG;
+    const Status start = triggered ? dev.startTriggeredSample(mode, 1U, 1000U)
+                                   : dev.startContinuousSample(1U, 1000U);
+    TEST_ASSERT_TRUE(start.inProgress());
+    PollContext poll{};
+    poll.maxTransfers = 4U;
+    if (triggered) {
+      TEST_ASSERT_TRUE(dev.pollJob(poll).inProgress());
+      poll.nowMs = 1U;
+      TEST_ASSERT_TRUE(dev.pollJob(poll).inProgress());
+      poll.nowMs = 100U;
+    }
+    TEST_ASSERT_TRUE(dev.pollJob(poll).ok());
+    JobResult result{};
+    TEST_ASSERT_TRUE(dev.takeJobResult(result).ok());
+    TEST_ASSERT_TRUE(result.sampleValid);
+    TEST_ASSERT_EQUAL_HEX8(CHANNEL_1, result.sample.validChannels);
+    const QuantityMask expected =
+        shunt ? kShuntAndCurrent : static_cast<QuantityMask>(Quantity::BUS);
+    TEST_ASSERT_EQUAL_HEX8(expected, result.sample.channels[0].validQuantities);
+  }
+}
+
+void test_read_blocking_full_measurements_and_slot_mapping() {
+  for (Mode mode : {Mode::SHUNT_BUS_CONT, Mode::SHUNT_BUS_TRIG}) {
+    FakeBus bus;
+    INA3221::INA3221 dev;
+    TEST_ASSERT_TRUE(dev.begin(blockingConfig(bus, mode)).ok());
+    writeFakeRegister(bus, cmd::REG_CH1_SHUNT, 0x0050U);
+    writeFakeRegister(bus, cmd::REG_CH1_BUS, 0x1388U);
+    ChannelMeasurement m = kSentinel;
+    TEST_ASSERT_TRUE(dev.readBlocking(&m).ok());
+    assertMeasurement({0.4f, 5.0f, 4.0f, 20.0f}, m);
+    if (mode == Mode::SHUNT_BUS_TRIG) {
+      AlertSnapshot retained{};
+      TEST_ASSERT_TRUE(dev.takeAlertEvents(retained).ok());
+      bus.clearMaskEnableReadClearFlags = true;
+      writeFakeRegister(bus, cmd::REG_MASK_ENABLE, cmd::MASK_CVRF | cmd::MASK_CF1);
+      writeFakeRegister(bus, cmd::REG_CH1_BUS, 0x6598U);
+      m = kSentinel;
+      TEST_ASSERT_TRUE(dev.readBlocking(&m).code == Err::OUT_OF_RANGE);
+      assertMeasurement(kSentinel, m);
+      TEST_ASSERT_TRUE(dev.peekAlertEvents(retained).ok());
+      TEST_ASSERT_BITS_HIGH(cmd::MASK_CVRF | cmd::MASK_CF1, retained.events);
+      TEST_ASSERT_EQUAL_HEX16(0U, readFakeRegister(bus, cmd::REG_MASK_ENABLE));
+    }
+  }
+
+  FakeBus bus;
+  INA3221::INA3221 dev;
+  Config cfg = blockingConfig(bus);
+  cfg.ch1Enable = false;
+  cfg.ch3Enable = true;
+  cfg.direction[2] = CurrentDirection::POSITIVE_SHUNT_IS_NEGATIVE_CURRENT;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  writeFakeRegister(bus, cmd::REG_CH3_SHUNT, 0x0050U);
+  writeFakeRegister(bus, cmd::REG_CH3_BUS, 0x6590U);
+  ChannelMeasurement m = kSentinel;
+  TEST_ASSERT_TRUE(dev.readBlocking(nullptr, nullptr, &m).ok());
+  assertMeasurement({0.4f, 26.0f, -4.0f, -104.0f}, m);
+}
+
+void test_read_blocking_invalid_later_slot_preserves_outputs_and_masked_batch() {
+  FakeBus bus;
+  INA3221::INA3221 dev;
+  Config cfg = blockingConfig(bus);
+  cfg.ch2Enable = true;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  writeFakeRegister(bus, cmd::REG_CH1_BUS, 0x1388U);
+  const struct {
+    uint16_t raw;
+    int32_t milliVolts;
+  } cases[] = {{0x6598U, 26008}, {0x7FF8U, 32760}, {0xFFF8U, -8}};
+  for (const auto& test : cases) {
+    writeFakeRegister(bus, cmd::REG_CH2_BUS, test.raw);
+    ChannelMeasurement ch1 = kSentinel;
+    ChannelMeasurement ch2 = kSentinel;
+    const uint32_t successes = dev.totalSuccess();
+    const Status st = dev.readBlocking(&ch1, &ch2);
+    TEST_ASSERT_TRUE(st.code == Err::OUT_OF_RANGE);
+    TEST_ASSERT_EQUAL_INT32(test.milliVolts, st.detail);
+    assertMeasurement(kSentinel, ch1);
+    assertMeasurement(kSentinel, ch2);
+    TEST_ASSERT_EQUAL_UINT32(successes + 4U, dev.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(0U, dev.totalFailures());
+    SampleBatch batch{};
+    TEST_ASSERT_TRUE(dev.peekLastSample(batch).ok());
+    TEST_ASSERT_EQUAL_HEX8(CHANNEL_1 | CHANNEL_2, batch.enabledChannels);
+    TEST_ASSERT_EQUAL_HEX8(CHANNEL_1, batch.validChannels);
+    TEST_ASSERT_EQUAL_INT32(test.milliVolts, batch.channels[1].busMilliVolts);
+    TEST_ASSERT_EQUAL_HEX8(kShuntAndCurrent, batch.channels[1].validQuantities);
+    TEST_ASSERT_TRUE(dev.readBlocking(&ch1).ok());
+    assertMeasurement({0.0f, 5.0f, 0.0f, 0.0f}, ch1);
+  }
+}
+
+void test_read_blocking_late_transport_error_preserves_prior_sample() {
+  FakeBus bus;
+  INA3221::INA3221 dev;
+  TEST_ASSERT_TRUE(dev.begin(blockingConfig(bus)).ok());
+  ChannelMeasurement m{};
+  TEST_ASSERT_TRUE(dev.readBlocking(&m).ok());
+  writeFakeRegister(bus, cmd::REG_CH1_SHUNT, 0x0050U);
+  bus.failReadCall = bus.readCalls + 2U;
+  bus.readStatus = Status::Error(Err::I2C_BUS, "late failure", -73);
+  m = kSentinel;
+  const Status st = dev.readBlocking(&m);
+  TEST_ASSERT_TRUE(st.code == Err::I2C_BUS);
+  TEST_ASSERT_EQUAL_INT32(-73, st.detail);
+  TEST_ASSERT_EQUAL_STRING("late failure", st.msg);
+  assertMeasurement(kSentinel, m);
+  TEST_ASSERT_EQUAL_UINT32(1U, dev.totalFailures());
+  TEST_ASSERT_TRUE(dev.state() == DriverState::DEGRADED);
+  SampleBatch batch{};
+  TEST_ASSERT_TRUE(dev.peekLastSample(batch).ok());
+  TEST_ASSERT_EQUAL_INT32(0, batch.channels[0].shuntMicroVolts);
+  TEST_ASSERT_TRUE(dev.readBlocking(&m).ok());
+  TEST_ASSERT_TRUE(dev.state() == DriverState::READY);
+  assertMeasurement({0.4f, 0.0f, 4.0f, 0.0f}, m);
+}
+
+void test_read_blocking_preserves_existing_ownership_and_certainty() {
+  FakeBus bus;
+  INA3221::INA3221 dev;
+  assertBlockingRejected(dev, bus, Err::NOT_INITIALIZED);
+  TEST_ASSERT_TRUE(dev.begin(blockingConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.startContinuousSample(42U, 1000U).inProgress());
+  assertBlockingRejected(dev, bus, Err::JOB_BUSY);
+  PollContext poll{};
+  poll.maxTransfers = 2U;
+  TEST_ASSERT_TRUE(dev.pollJob(poll).ok());
+  assertBlockingRejected(dev, bus, Err::RESULT_PENDING);
+  JobResult result{};
+  TEST_ASSERT_TRUE(dev.takeJobResult(result).ok());
+  TEST_ASSERT_EQUAL_UINT32(42U, result.requestId);
+  TEST_ASSERT_TRUE(result.sampleValid);
+  TEST_ASSERT_TRUE(dev.startConversion(Mode::SHUNT_BUS_TRIG).inProgress());
+  assertBlockingRejected(dev, bus, Err::CONVERSION_BUSY);
+  TEST_ASSERT_TRUE(dev.cancelConversion().ok());
+  TEST_ASSERT_TRUE(dev.softReset().ok());
+  assertBlockingRejected(dev, bus, Err::CONFIG_UNKNOWN);
+  TEST_ASSERT_TRUE(dev.measurementConfigState() == AppliedConfigState::DIRTY);
+}
+
 void test_read_blocking_times_out_with_stalled_clock() {
   FakeBus bus;
   INA3221::INA3221 dev;
@@ -2211,8 +2506,9 @@ void test_read_blocking_times_out_with_stalled_clock() {
   cfg.mode = Mode::SHUNT_BUS_TRIG;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
-  ChannelMeasurement m;
+  ChannelMeasurement m = kSentinel;
   Status st = dev.readBlocking(&m, nullptr, nullptr, 5);
+  assertMeasurement(kSentinel, m);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::DEADLINE_EXPIRED),
                           static_cast<uint8_t>(st.code));
   TEST_ASSERT_EQUAL_UINT32(0U, bus.yieldCalls);
@@ -2257,8 +2553,9 @@ void test_read_blocking_stall_guard_cancels_feasible_wait() {
   cfg.mode = Mode::SHUNT_BUS_TRIG;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
-  ChannelMeasurement measurement{};
+  ChannelMeasurement measurement = kSentinel;
   const Status st = dev.readBlocking(&measurement, nullptr, nullptr, 200U);
+  assertMeasurement(kSentinel, measurement);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::CANCELLED),
                           static_cast<uint8_t>(st.code));
   TEST_ASSERT_TRUE(bus.yieldCalls >= INA3221::INA3221::STALLED_CLOCK_SPIN_LIMIT);
@@ -2287,13 +2584,7 @@ void test_read_blocking_rejects_all_null_outputs_without_i2c() {
   INA3221::INA3221 dev;
   TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
 
-  const uint32_t readsBefore = bus.readCalls;
-  const uint32_t writesBefore = bus.writeCalls;
-  Status st = dev.readBlocking(nullptr, nullptr, nullptr);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT32(readsBefore, bus.readCalls);
-  TEST_ASSERT_EQUAL_UINT32(writesBefore, bus.writeCalls);
+  assertBlockingRejected(dev, bus, Err::INVALID_PARAM, 0U);
 }
 
 void test_read_blocking_rejects_oversized_timeout_without_i2c() {
@@ -2303,15 +2594,7 @@ void test_read_blocking_rejects_oversized_timeout_without_i2c() {
   cfg.mode = Mode::SHUNT_BUS_TRIG;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
-  const uint32_t readsBefore = bus.readCalls;
-  const uint32_t writesBefore = bus.writeCalls;
-  ChannelMeasurement m;
-  Status st = dev.readBlocking(&m, nullptr, nullptr,
-                               static_cast<uint32_t>(INT32_MAX) + 1U);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT32(readsBefore, bus.readCalls);
-  TEST_ASSERT_EQUAL_UINT32(writesBefore, bus.writeCalls);
+  assertBlockingRejected(dev, bus, Err::INVALID_PARAM, CHANNEL_1, INT32_MAX + 1U);
 }
 
 // ============================================================================
@@ -2629,6 +2912,15 @@ int main() {
   RUN_TEST(test_tick_after_conversion_delay_reads_and_clears_alert_flags);
   RUN_TEST(test_read_conversion_ready_propagates_i2c_error);
   RUN_TEST(test_tick_status_propagates_i2c_error_after_delay_gate);
+  RUN_TEST(test_read_blocking_explicit_deadline_requires_clock);
+  RUN_TEST(test_read_blocking_automatic_clockless_continuous_only);
+  RUN_TEST(test_read_blocking_elapsed_budget_stops_before_second_read);
+  RUN_TEST(test_read_blocking_disabled_requests_are_bus_silent);
+  RUN_TEST(test_read_blocking_requires_both_quantities_without_restricting_owner);
+  RUN_TEST(test_read_blocking_full_measurements_and_slot_mapping);
+  RUN_TEST(test_read_blocking_invalid_later_slot_preserves_outputs_and_masked_batch);
+  RUN_TEST(test_read_blocking_late_transport_error_preserves_prior_sample);
+  RUN_TEST(test_read_blocking_preserves_existing_ownership_and_certainty);
   RUN_TEST(test_read_blocking_times_out_with_stalled_clock);
   RUN_TEST(test_read_blocking_uses_wrap_safe_elapsed_time);
   RUN_TEST(test_read_blocking_tolerates_many_spins_per_millisecond);

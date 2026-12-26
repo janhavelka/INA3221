@@ -78,10 +78,11 @@ represents exactly one synchronous physical attempt and must:
 - avoid hidden retry, recovery, bus reconfiguration, or interleaving; and
 - avoid calling back into the same `INA3221` object.
 
-`nowMs` drives legacy blocking helpers and the health timestamps exposed as
-`lastOkMs()` / `lastErrorMs()`; `cooperativeYield` is used only by blocking
-compatibility work. The production job API receives 64-bit monotonic time
-directly through `PollContext`.
+`nowMs` supplies the health timestamps exposed as `lastOkMs()` / `lastErrorMs()`.
+Provide this monotonic clock for every triggered `readBlocking()` call and
+whenever you pass an explicit overall timeout. Keep transport callbacks and
+the optional `cooperativeYield` bounded. The driver cannot preempt either.
+The production job API receives 64-bit monotonic time through `PollContext`.
 
 The driver records whether it invoked a callback before classifying an owner
 deadline failure or possible write effect. Callback-local validation should
@@ -257,6 +258,12 @@ profile generation. Triggered samples use `TRIGGERED_ATOMIC`; continuous reads
 use `CONTINUOUS_MIXED_AGE` because channel registers are read sequentially.
 Partial work is never published as the last-good sample, and `peekLastSample()`
 performs no I2C.
+
+The shunt-sum register adds shunt **voltages**. Treat the sum or its alert
+limit as total current only when all selected channels have equal shunt
+resistances. With unequal shunts the voltage sum is still usable. For total
+current, add the individually calibrated currents instead. See the bundled
+TI SBOS576C (September 2025), §§7.3.2.1 and 7.6.2.14–15.
 
 ## Alert evidence and configuration certainty
 
@@ -449,6 +456,12 @@ retry, and recovery policy. A tracked success returns health to `READY` and
 clears consecutive failures. Totals saturate and remain object-lifetime
 diagnostics across bind/unbind cycles.
 
+An identity mismatch during `INITIALIZE` or `recover()` is reported and counted
+as a failure. Diagnostic `probe()` uses raw reads and leaves health unchanged.
+After a previous successful initialization, an ID mismatch can leave verified
+configuration `APPLIED`. If your application requires renewed identity, withhold
+samples until a full initialization succeeds. `startReconcile()` skips ID checks.
+
 Do not automatically retry `PARTIAL` or `INDETERMINATE` writes as though no
 hardware change occurred. Take the result, inspect certainty/effect, and run
 `startReconcile()` or `startInitialize()` under application policy.
@@ -516,14 +529,31 @@ successful Mask/Enable read, including raw diagnostic reads, hands observed
 CVRF to an outstanding legacy conversion.
 
 The staged compatibility methods extend their 32-bit monotonic time input
-through one wrap for the active job; callers must poll at least once per 32-bit
-clock period. `readBlocking()` uses wrap-safe elapsed time, publishes capture
-uptime in the caller's absolute monotonic domain, and has a stalled-clock spin
-guard that resets on time or transfer progress. When its timeout is
-omitted, it derives a finite bound from the verified profile, maximum conversion
-time, successful-path transfer count, and configured per-transfer timeout. An
-explicit timeout remains available when the application needs a tighter bound.
-Prefer the explicit 64-bit production API for new code.
+through one wrap for the active job. Poll at least once per 32-bit clock period.
+
+### Blocking reads
+
+Each non-null `readBlocking()` output requests shunt voltage, bus voltage,
+current and power. Pass pointers only for enabled channels in `SHUNT_BUS_CONT`
+or `SHUNT_BUS_TRIG`. Disabled requests, other modes and missing required clocks
+return `INVALID_CONFIG` before I2C. Passing no outputs or an invalid explicit
+timeout returns `INVALID_PARAM`.
+
+All requested outputs stay unchanged on any error. A requested bus voltage
+outside 0–26,000 mV returns `OUT_OF_RANGE`. Other missing required data returns
+`NO_RESULT`. A successful acquisition remains available via `peekLastSample()`
+even when the wrapper rejects its data. For single-quantity or partial data,
+use the owner jobs and check `enabledChannels`, `validChannels` and each
+channel's `validQuantities` in the resulting `SampleBatch`.
+
+An explicit timeout of 1 through `INT32_MAX` ms requires `nowMs`, as does any
+triggered read. Omitting the timeout or passing `AUTO_BLOCKING_TIMEOUT_MS`
+derives a bound from the profile, maximum conversion time, successful-path
+transfer count and per-transfer ceiling. Automatic continuous reads can run
+without a clock under those callback bounds, with zero capture uptime.
+With a clock, elapsed time is wrap-safe and capture uptime stays in the
+caller's absolute monotonic domain. Time or transfer progress resets the
+stalled-clock guard.
 
 ## Installation and integration
 

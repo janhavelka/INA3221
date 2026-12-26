@@ -22,6 +22,8 @@ enum class DriverState : uint8_t {
 };
 
 /// @brief Per-channel converted measurement result.
+/// @note All four fields are required by INA3221::readBlocking(). For
+/// single-quantity modes use SampleBatch and inspect the validity masks.
 struct ChannelMeasurement {
   float shuntVoltage_mV = 0.0f;   ///< Shunt voltage in millivolts
   float busVoltage_V = 0.0f;      ///< Bus voltage in volts
@@ -480,7 +482,7 @@ public:
   ///       make this observed view differ until reconciliation.
   const Config& getConfig() const { return _legacyConfigView; }
 
-  // === Diagnostics (no health tracking) ===
+  // === Diagnostics and recovery ===
   /// @brief Check device identity without changing health counters.
   /// @return OK when both identity registers match, otherwise the exact
   /// transport or identity-mismatch status.
@@ -490,6 +492,9 @@ public:
 
   /// @brief Synchronously reinitialize and verify the retained profile.
   /// @return OK after full verification, otherwise the terminal error.
+  /// @note An ID mismatch counts as a failure but can leave prior register
+  /// verification intact. If renewed identity is required, withhold samples
+  /// until full initialization succeeds. startReconcile() omits the ID checks.
   Status recover();
 
   /// @brief Populate a legacy settings snapshot without I2C.
@@ -575,6 +580,8 @@ public:
   Status readChannel(Channel ch, ChannelMeasurement& out);
 
   /// @brief Read the raw shunt-voltage summation register.
+  /// @note Interpreting the sum or its limit as total current requires equal
+  /// shunt resistances on all selected channels (TI SBOS576C, section 7.3.2.1).
   /// @param raw Receives the signed datasheet-format sum register.
   /// @return Status from precondition, readiness, and register-read checks.
   /// @note Requires a shunt-measuring mode, at least one selected summation
@@ -589,6 +596,7 @@ public:
 
   /// @brief Read and convert the shunt-voltage summation register.
   /// @param mV Receives the signed sum in millivolts.
+  /// @note See readShuntSumRaw() for freshness and equal-shunt requirements.
   /// @return Status from readShuntSumRaw().
   Status readShuntSumVoltage(float& mV);
 
@@ -672,18 +680,24 @@ public:
   /// configured per-transfer ceiling.
   static constexpr uint32_t AUTO_BLOCKING_TIMEOUT_MS = UINT32_MAX;
 
-  /// Convenience-only helper that may start a conversion, poll repeatedly,
-  /// yield cooperatively, clear Mask/Enable flags through readiness polling,
-  /// and read multiple channel registers in one call. Keep explicit staged
-  /// operations in deadline-owned steady polling paths.
-  /// @return INVALID_PARAM if no channel output pointer is provided or the
-  ///         explicit timeout is zero or too large for wrap-safe local
-  ///         deadline math; timeout derivation failures are returned directly.
+  /// @brief Read complete measurements for the requested enabled channels.
+  /// @note Requires SHUNT_BUS_CONT or SHUNT_BUS_TRIG. Every non-null output
+  /// receives all four quantities on success. All outputs remain unchanged
+  /// on failure. A committed SampleBatch remains available via peekLastSample()
+  /// with its validity masks even if this wrapper rejects a requested reading.
+  /// @note Explicit timeouts and all triggered reads require a monotonic nowMs
+  /// hook. Automatic continuous reads without a clock rely on per-transfer
+  /// bounds and have zero capture uptime. Polls may yield and triggered reads
+  /// consume Mask/Enable flags, retaining the observed events.
   /// @param ch1 Optional channel 1 output.
   /// @param ch2 Optional channel 2 output.
   /// @param ch3 Optional channel 3 output.
   /// @param timeoutMs Non-zero explicit overall timeout at most INT32_MAX, or
-  ///                  AUTO_BLOCKING_TIMEOUT_MS to derive a safe bound.
+  ///                  AUTO_BLOCKING_TIMEOUT_MS to derive a profile-based bound.
+  /// @return INVALID_PARAM for no outputs or invalid timeout, INVALID_CONFIG
+  /// for disabled requests, incompatible mode or missing required clock,
+  /// OUT_OF_RANGE for requested bus data outside 0..26000 mV, NO_RESULT for
+  /// missing data, or the original admission, timing or acquisition status.
   Status readBlocking(
       ChannelMeasurement* ch1 = nullptr,
       ChannelMeasurement* ch2 = nullptr,
@@ -823,6 +837,8 @@ public:
   Status getWarningAlertLimit(Channel ch, int16_t& raw);
 
   /// @brief Set shunt-voltage summation alert limit.
+  /// @note A total-current threshold requires equal shunt resistances on
+  /// all selected channels. See readShuntSumRaw().
   /// @param raw Datasheet-format raw threshold; reserved bit 0 is cleared before write.
   /// @return Status from register write and readback verification.
   Status setShuntSumLimit(int16_t raw);

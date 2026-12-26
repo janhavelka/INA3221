@@ -1,5 +1,35 @@
 # INA3221 audit triage
 
+## Implementation update, 2026-12-26
+
+The [implementation task](prompts/01-audit-corrections.md) started at
+[`3647d51`](https://github.com/janhavelka/INA3221/tree/3647d51a603fedee98bb8430c3ee9e4b302d2a68)
+with 155 passing native tests. The findings below describe the earlier revision.
+
+- **December #1 fixed.** Without a clock, a 1 ms deadline allowed two or six
+  1 ms reads. Explicit deadlines and triggered blocking reads now require a
+  clock before I2C. Automatic continuous reads still work without one.
+- **December #2 fixed.** Disabled, single-quantity and out-of-range requests
+  could report success. The wrapper now checks every requested measurement
+  before copying any output. The owner retains the batch and its validity masks.
+- **May L3 fixed.** The core guard now checks direct framework includes,
+  framework identifiers and common allocation constructs. Its lexical checks
+  do not expand macros, resolve aliases or evaluate conditional compilation.
+- **May M5 and December #3 documented.** See the [README](../README.md) for
+  equal-shunt requirements and how to resume sampling after an ID mismatch.
+  Recovery policy and timing are unchanged.
+
+The first regression run exposed five failures on the original driver.
+All 164 tests passed after the fixes, including nine new cases. Strict
+compilation, static and metadata checks, the HIL parser, Doxygen and
+packaging passed. Both ESP32-S2 and ESP32-S3 built with Arduino and
+native ESP-IDF 6.0.1. Independent review confirmed all six
+CLI callers handle errors. The 404 default and 407 benchmark dry-run commands
+matched the starting revision. **TIM-1 and HIL-1 remain open** pending
+analyzer measurements and identified-fixture testing.
+
+## Original review
+
 Reviewed on 2026-12-26 against [`main` at `e443cf6`](https://github.com/janhavelka/INA3221/tree/e443cf6c06dc05db1dbde5e909f75d9815842013)
 (3.2.0). **Keep two functional findings, both in the synchronous
 `readBlocking()` compatibility API.** The higher priority is silent loss of
@@ -29,13 +59,13 @@ The probe reset the transfer log after successful initialization.
 
 ### 1. Explicit timeout without a clock
 
-**Keep as a contract defect, low severity.** The [public method](../include/INA3221/INA3221.h#L675-L691)
-calls this an overall timeout. [NowMsFn](../include/INA3221/Config.h#L50-L55)
+**Keep as a contract defect, low severity.** The [public method](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/include/INA3221/INA3221.h#L675-L691)
+calls this an overall timeout. [NowMsFn](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/include/INA3221/Config.h#L50-L55)
 warns that blocking helpers cannot track wall time without a clock. The
 continuous path accepts that combination. Each one-transfer poll sees zero
-elapsed time, so [the timeout calculation](../src/INA3221.cpp#L825-L845)
+elapsed time, so [the timeout calculation](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/src/INA3221.cpp#L825-L845)
 can grant the full budget again. Transfer progress resets the
-[stall guard](../src/INA3221.cpp#L2327-L2364).
+[stall guard](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/src/INA3221.cpp#L2327-L2364).
 
 The probe called `readBlocking(&ch1, nullptr, nullptr, 1)` and charged each
 successful read its supplied timeout in a counter.
@@ -50,7 +80,7 @@ allowed transfer time and exclude scheduling and CPU overhead.
 | All channels enabled, only CH1 requested, no clock | 6 | 6 ms | `OK` |
 
 Individual transfers remain bounded. Triggered reads already reject a missing
-clock, and [automatic timeout derivation](../src/INA3221.cpp#L1240-L1270)
+clock, and [automatic timeout derivation](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/src/INA3221.cpp#L1240-L1270)
 budgets the transfers together. Owner jobs receive time from the caller.
 This limited exposure and the documented clock constraint justify lowering
 the severity. A regression test should require the two-read case to reject
@@ -59,9 +89,9 @@ explicit elapsed time limits would account for time between callbacks.
 
 ### 2. Unavailable measurements reported as successful
 
-**Keep, medium severity.** The [owner path](../src/INA3221.cpp#L1588-L1616)
+**Keep, medium severity.** The [owner path](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/src/INA3221.cpp#L1588-L1616)
 skips disabled channels and sets validity masks. The
-[blocking copy](../src/INA3221.cpp#L2364-L2380) ignores both masks, and
+[blocking copy](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/src/INA3221.cpp#L2364-L2380) ignores both masks, and
 `ChannelMeasurement` has no validity field. A real zero and missing data
 can look identical. In [v2.0.0](https://github.com/janhavelka/INA3221/blob/bcf1abb62d453421f12847de873241963c32c79a/src/INA3221.cpp#L796-L859)
 each requested output went through `readChannel()`, which checked the channel
@@ -77,11 +107,11 @@ The disabled-only call was `readBlocking(nullptr, &ch2, nullptr, 100)`.
 | Disabled CH2 alone or with CH1 | `0x01` and `0x02` read, only CH1 valid | `OK`, four zeros for CH2 |
 | Disabled CH2, triggered mode with advancing clock | Mask/Enable and CH1 read, only CH1 valid | `OK`, four zeros for CH2 |
 | CH1, shunt only or bus only | CH1 valid for its mode, quantity mask `0x05` or `0x02` | `OK`, zeros in unmeasured fields |
-| CH1, injected bus word `0x7FF8` | [Conversion](../src/INA3221.cpp#L463-L480) leaves bus and power validity unset, channel mask zero | `OK`, 32.76 V and 0 mW |
+| CH1, injected bus word `0x7FF8` | [Conversion](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/src/INA3221.cpp#L463-L480) leaves bus and power validity unset, channel mask zero | `OK`, 32.76 V and 0 mW |
 
 Direct `readChannel(Channel::CH2, out)` returned `INVALID_CONFIG` without I2C
-and preserved the sentinel. Both the [Arduino](../examples/01_basic_bringup_cli/main.cpp#L1148-L1163)
-and [IDF](../examples/esp_idf/basic/main/main.cpp#L535-L551) examples omit
+and preserved the sentinel. Both the [Arduino](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/examples/01_basic_bringup_cli/main.cpp#L1148-L1163)
+and [IDF](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/examples/esp_idf/basic/main/main.cpp#L535-L551) examples omit
 disabled output pointers but print every field of a successful result.
 
 Single-quantity modes are valid owner operations, so checking `validChannels`
@@ -100,11 +130,11 @@ only CH1, committed a valid batch and restored `READY`. A subsequent
 `startReconcile()` read the eleven managed registers without reading either
 ID. A failed first `begin()` left sampling unavailable.
 
-[Identity checks](../src/INA3221.cpp#L1302-L1340) fail before any profile
+[Identity checks](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/src/INA3221.cpp#L1302-L1340) fail before any profile
 write. [Configuration certainty](../README.md#alert-evidence-and-configuration-certainty) records register
 verification, [health](../README.md#error-and-health-model) tracks communication, and
-[`sampleValid`](../include/INA3221/INA3221.h#L265) indicates a committed batch.
-None guarantees renewed identity. The [existing test](../test/test_basic.cpp#L693-L725)
+[`sampleValid`](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/include/INA3221/INA3221.h#L265) indicates a committed batch.
+None guarantees renewed identity. The [existing test](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/test/test_basic.cpp#L693-L725)
 explicitly permits a direct read after a mismatch. It leaves managed sample
 admission unspecified. The probe changed only the ID response, so it cannot
 establish that a different physical device supplied the sample.
@@ -176,7 +206,7 @@ have different meanings from the August IDs.
 | H3 | Resolved by PV-1 | Millivolt limits and verification cover the register window. Mode, wiring and observation age determine whether a product can use PV. No blanket ban on setting thresholds in shunt-only mode is warranted. |
 | H4 | Fixed by explicit recovery | `_desiredRegister()` covers all eleven managed registers. Confirmed reset makes both families dirty. Reconcile or recover restores the desired limits. Automatic replay on reset is outside the contract. |
 | H5 | Unproven | `maximumCycleTimeUs()` deliberately includes averaging in its scheduling bound. Filter behavior alone cannot establish earliest triggered CVRF. See TIM-1. |
-| M1 | Fixed | The [driver](../include/INA3221/INA3221.h#L289-L302) deletes copy and move construction and assignment. Owner tests assert all four traits. |
+| M1 | Fixed | The [driver](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/include/INA3221/INA3221.h#L289-L302) deletes copy and move construction and assignment. Owner tests assert all four traits. |
 | M2 | Compatibility limitation | `tickStatus()`, `readConversionReady()` and `powerDown()` report errors. `end()` performs no I2C. Legacy `tick()`, `conversionReady()` and invalid-channel scalar getters still omit status. |
 | M3 | Fixed | `probe()` and initialization preserve transport errors and distinguish the two ID mismatches. December #3 concerns what happens after that error. |
 | M4 | Fixed | `writeRegister16()` checks `isWritableRegisterAddress()` before I2C. The register classification test covers the address space. |
@@ -184,10 +214,10 @@ have different meanings from the August IDs.
 | M6 | Fixed for production profiles | Enabled `DeviceProfile` channels require calibration. Legacy `Config` retains 0.1 Ω defaults, so users must check them against the board. |
 | M7 | Original partly incorrect | The [old README](https://github.com/janhavelka/INA3221/blob/6b17a1b6c58b14df014c879e71fc4ac5e3a25651/README.md?plain=1#L230) already required a single context. The class now explicitly excludes reentrancy and ISR calls. |
 | M8 | Reject as a defect | The [native adapter contract](IDF_PORT.md#ownership-contract) assigns serialization to the application. An ambiguous NACK maps to `I2C_ERROR` with native detail. Guessing the phase could misclassify write effects. |
-| M9 | Narrow historical gap fixed | The original ESP32 setup configured a bus timeout but ignored tighter callback requests. The [Wire adapter](../examples/common/I2cTransport.h#L62-L81) now rejects them before backend access. |
+| M9 | Narrow historical gap fixed | The original ESP32 setup configured a bus timeout but ignored tighter callback requests. The [Wire adapter](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/examples/common/I2cTransport.h#L62-L81) now rejects them before backend access. |
 | M10 | Test gap addressed | [ScriptedTransport](../test/support/ScriptedTransport.h) verifies address, timeout, shape and sequence and models destructive reads and injected failures. The simpler fake remains useful for other tests. |
 | L1 | Main concern addressed | [Board guidance](../README.md#hardware-and-address-selection) covers Kelvin routing and calibration. [PV guidance](../README.md#power-valid-integration) states the 0–26 V measurement range and separate pin limits. Board qualification remains necessary. |
-| L2 | Clarified | [Raw read contracts](../include/INA3221/INA3221.h#L534-L542) specify 16-bit register words. Scaling helpers extract bits 15 through 3. Additional method aliases are optional. |
+| L2 | Clarified | [Raw read contracts](https://github.com/janhavelka/INA3221/blob/e443cf6c06dc05db1dbde5e909f75d9815842013/include/INA3221/INA3221.h#L534-L542) specify 16-bit register words. Scaling helpers extract bits 15 through 3. Additional method aliases are optional. |
 | L3 | **Keep, low-priority tooling gap** | The timing guard checks five timing calls and `Arduino.h`. September F2 improved parsing. The wider framework and heap checks requested here remain absent. No corresponding use was found in the core. |
 
 For L3, running the guard against individual in-memory snippets flagged

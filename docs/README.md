@@ -17,11 +17,11 @@ contains maintained integration guidance and the primary device datasheet.
 
 ## Audit record
 
-- [Implementation prompt](prompts/01-audit-corrections.md) covers the two
-  blocking-read fixes, static checks, documentation and independent review.
-- [Finding-by-finding review](AUDIT_TRIAGE.md) filters all three reports as
-  of 2026-12-26. Two `readBlocking()` issues remain actionable. It also
-  separates the open tooling and hardware questions from driver defects.
+- [Finding-by-finding review](AUDIT_TRIAGE.md) records the fixes for both
+  `readBlocking()` issues and the core guard, plus guidance on shunt sums
+  and recovery after an identity mismatch.
+- [Implementation prompt](prompts/01-audit-corrections.md) preserves the
+  correction scope, regression cases and independent review requirements.
 - [Functional audit](functional-audit-2026-12-25.md) records the three
   December observations and the original proposed remedies.
 - [Retained branch review](RETAINED_BRANCH_AUDIT.md) inventories historical
