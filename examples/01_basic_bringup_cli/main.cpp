@@ -4,7 +4,6 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 
 #include <Arduino.h>
 #include <esp_timer.h>
@@ -64,7 +63,6 @@ struct RegisterEvidence {
   uint16_t expected = 0;
   uint16_t actual = 0;
   uint16_t compareMask = 0xFFFFU;
-  bool readOk = false;
   INA3221::Status status = INA3221::Status::Ok();
 };
 
@@ -101,9 +99,7 @@ struct ChannelStressStats {
 };
 
 struct StressStats {
-  bool active = false;
   uint32_t startMs = 0;
-  uint32_t endMs = 0;
   int target = 0;
   int attempts = 0;
   int success = 0;
@@ -262,31 +258,12 @@ void serviceCliOutput() {
 }
 
 void resetStressStats(int target) {
-  stressStats.active = true;
+  stressStats = StressStats{};
   stressStats.startMs = millis();
-  stressStats.endMs = 0;
   stressStats.target = target;
-  stressStats.attempts = 0;
-  stressStats.success = 0;
-  stressStats.errors = 0;
-  stressStats.lastError = INA3221::Status::Ok();
-
   for (int ch = 0; ch < 3; ++ch) {
-    ChannelStressStats& stats = stressStats.channels[ch];
-    stats.enabled = device.getChannelEnable(static_cast<INA3221::Channel>(ch));
-    stats.hasSample = false;
-    stats.minVshuntMv = std::numeric_limits<float>::max();
-    stats.maxVshuntMv = std::numeric_limits<float>::lowest();
-    stats.minVbusV = std::numeric_limits<float>::max();
-    stats.maxVbusV = std::numeric_limits<float>::lowest();
-    stats.minCurrentMa = std::numeric_limits<float>::max();
-    stats.maxCurrentMa = std::numeric_limits<float>::lowest();
-    stats.minPowerMw = std::numeric_limits<float>::max();
-    stats.maxPowerMw = std::numeric_limits<float>::lowest();
-    stats.sumVshuntMv = 0.0;
-    stats.sumVbusV = 0.0;
-    stats.sumCurrentMa = 0.0;
-    stats.sumPowerMw = 0.0;
+    stressStats.channels[ch].enabled =
+        device.getChannelEnable(static_cast<INA3221::Channel>(ch));
   }
 }
 
@@ -363,9 +340,7 @@ void printStressChannelSummary(int chNum, const ChannelStressStats& stats, int s
 }
 
 void finishStressStats() {
-  stressStats.active = false;
-  stressStats.endMs = millis();
-  const uint32_t durationMs = stressStats.endMs - stressStats.startMs;
+  const uint32_t durationMs = millis() - stressStats.startMs;
 
   Serial.println("=== Stress Summary ===");
   Serial.printf("  Target: %d\n", stressStats.target);
@@ -519,7 +494,7 @@ void printHelp() {
   cli::printHelpItem("job init", "Start identity/profile initialization");
   cli::printHelpItem("job apply", "Apply and verify the active desired profile");
   cli::printHelpItem("job reconcile", "Reapply and verify the active profile");
-  cli::printHelpItem("job sample", "Start triggered sample using active mode");
+  cli::printHelpItem("job sample", "Start triggered or continuous sample using active mode");
   cli::printHelpItem("job continuous [0|1]", "Start continuous sample; optionally consume alerts");
   cli::printHelpItem("job powerdown", "Start verified power-down operation");
   cli::printHelpItem("job cancel", "Cancel active job without I2C");
@@ -998,7 +973,7 @@ INA3221::Status readRegisterAt(uint8_t address, uint8_t reg, uint16_t& value) {
   return INA3221::Status::Ok();
 }
 
-void scanIna3221Addresses() {
+void scanIna3221Addresses(const char* summary) {
   Serial.println("=== INA3221 Address Probe (raw, no driver-health tracking) ===");
   uint8_t healthy = 0;
   for (uint8_t address = i2c_scanner::INA3221_ADDR_MIN;
@@ -1031,7 +1006,7 @@ void scanIna3221Addresses() {
                   manufacturer, die, match ? "HEALTHY_INA3221" : "ID_MISMATCH");
     if (match) ++healthy;
   }
-  Serial.printf("  Healthy INA3221 devices: %u\n", static_cast<unsigned>(healthy));
+  Serial.printf("  %s: %u\n", summary, static_cast<unsigned>(healthy));
   if (healthy == 0U) {
     printStatus(INA3221::Status::Error(
         INA3221::Err::DEVICE_NOT_FOUND, "No healthy INA3221 found"));
@@ -1056,7 +1031,7 @@ void retainCurrentProfile() {
   }
 }
 
-INA3221::Status initializeDeviceAt(uint8_t address, bool automaticService) {
+INA3221::Status initializeDeviceAt(uint8_t address) {
   if (!i2c_scanner::isIna3221Address(address)) {
     return INA3221::Status::Error(INA3221::Err::INVALID_PARAM,
                                   "Address must be 0x40-0x43", address);
@@ -1081,7 +1056,7 @@ INA3221::Status initializeDeviceAt(uint8_t address, bool automaticService) {
       ownerDeadlineFor(INA3221::JobKind::INITIALIZE, profile));
   if (st.inProgress()) {
     ownerDemoPhase = OwnerDemoPhase::ACTIVE;
-    ownerAutoService = automaticService;
+    ownerAutoService = true;
     startupSamplePending = false;
   }
   return st;
@@ -1420,7 +1395,7 @@ void printVerificationEvidence() {
                 static_cast<unsigned>(lastVerification.readFailures));
   for (uint8_t i = 0; i < lastVerification.count; ++i) {
     const RegisterEvidence& item = lastVerification.registers[i];
-    if (!item.readOk) {
+    if (!item.status.ok()) {
       Serial.printf("  REG 0x%02X %-11s READ_ERROR code=%s detail=%ld msg=%s\n",
                     item.reg, registerName(item.reg), errToStr(item.status.code),
                     static_cast<long>(item.status.detail),
@@ -1470,8 +1445,7 @@ INA3221::Status verifyManagedRegisters() {
   for (uint8_t i = 0; i < lastVerification.count; ++i) {
     RegisterEvidence& item = lastVerification.registers[i];
     item.status = device.readRegister16(item.reg, item.actual);
-    item.readOk = item.status.ok();
-    if (!item.readOk) {
+    if (!item.status.ok()) {
       if (firstReadError.ok()) firstReadError = item.status;
       ++lastVerification.readFailures;
       continue;
@@ -2033,10 +2007,10 @@ void processCommand(const String& cmdLine) {
   } else if (cmd == "version" || cmd == "ver") {
     printVersionInfo();
   } else if (cmd == "scan") {
-    i2c_scanner::scanDefault();
-    scanIna3221Addresses();
+    i2c_scanner::scan(Wire);
+    scanIna3221Addresses("INA3221 recognized");
   } else if (cmd == "scanina") {
-    scanIna3221Addresses();
+    scanIna3221Addresses("Healthy INA3221 devices");
   } else if (cmd == "job" || cmd == "job progress") {
     printOwnerJobProgress();
   } else if (cmd == "job init") {
@@ -2192,7 +2166,7 @@ void processCommand(const String& cmdLine) {
       LOGW("Invalid address; use init [0x40-0x43]");
       return;
     }
-    printStatus(initializeDeviceAt(address, true));
+    printStatus(initializeDeviceAt(address));
   } else if (cmd == "end") {
     const INA3221::Status idle = requireIdleOwnerJob();
     if (!idle.ok()) {
@@ -2903,7 +2877,7 @@ void setup() {
   }
   LOGI("I2C initialized (SDA=%d, SCL=%d)", board::I2C_SDA, board::I2C_SCL);
 
-  i2c_scanner::scanDefault();
+  i2c_scanner::scan(Wire);
 
   const INA3221::TransportConfig transportConfig = makeOwnerTransport();
   const INA3221::DeviceProfile profile = makeOwnerProfile();

@@ -41,7 +41,6 @@ struct FakeBus {
   bool commitWrites = true;
   uint8_t readRegs[128] = {};
   uint8_t readRegCount = 0;
-  uint8_t lastReadReg = 0;
   uint8_t lastWriteReg = 0;
   uint16_t lastWriteValue = 0;
   uint32_t failWriteCall = 0;
@@ -70,7 +69,6 @@ struct FakeBus {
 
   void clearReadLog() {
     readRegCount = 0;
-    lastReadReg = 0;
   }
 };
 
@@ -118,7 +116,6 @@ Status fakeWriteRead(uint8_t, const uint8_t* txData, size_t txLen, uint8_t* rxDa
   }
   // Return register-specific data based on register address
   uint8_t reg = txData[0];
-  bus->lastReadReg = reg;
   if (bus->chargeReadTimeout) {
     if (bus->readRegCount < 6U) bus->readTimeouts[bus->readRegCount] = timeoutMs;
     bus->chargedMs += timeoutMs;
@@ -2645,22 +2642,22 @@ void test_raw_transport_rejects_invalid_buffers() {
   uint8_t byte = 0;
   uint8_t rx = 0;
 
-  Status st = dev._i2cWriteRaw(nullptr, 1);
+  Status st = dev._i2cWriteRaw(nullptr, 1, 10U);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
 
-  st = dev._i2cWriteRaw(&byte, 0);
+  st = dev._i2cWriteRaw(&byte, 0, 10U);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
 
-  st = dev._i2cWriteReadRaw(nullptr, 1, &rx, 1);
+  st = dev._i2cWriteReadRaw(nullptr, 1, &rx, 1, 10U);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
 
-  st = dev._i2cWriteReadRaw(&byte, 0, &rx, 1);
+  st = dev._i2cWriteReadRaw(&byte, 0, &rx, 1, 10U);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
 
-  st = dev._i2cWriteReadRaw(&byte, 1, nullptr, 1);
+  st = dev._i2cWriteReadRaw(&byte, 1, nullptr, 1, 10U);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
 
-  st = dev._i2cWriteReadRaw(&byte, 1, &rx, 0);
+  st = dev._i2cWriteReadRaw(&byte, 1, &rx, 0, 10U);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
 }
 

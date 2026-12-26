@@ -34,7 +34,6 @@ public:
   /// Data/effect to model when a read callback returns an error.
   enum class ReadErrorEffect : uint8_t {
     NONE,             ///< No data and no destructive register-read effect.
-    FULL_DATA,        ///< Both bytes were received before the error.
     FIRST_BYTE_ONLY   ///< Only rx[0] was received before the error.
   };
 
@@ -68,15 +67,7 @@ public:
   };
 
   struct CallRecord {
-    TransferKind kind = TransferKind::WRITE_READ;
-    uint8_t address = 0;
     uint32_t timeoutMs = 0;
-    size_t txLen = 0;
-    size_t rxLen = 0;
-    uint8_t tx[3] = {0, 0, 0};
-    uint8_t rx[2] = {0, 0};
-    INA3221::Status result = INA3221::Status::Ok();
-    bool registerWriteCommitted = false;
     bool destructiveReadOccurred = false;
   };
 
@@ -92,8 +83,11 @@ public:
 
   /// Clear expectations, calls, and violations while retaining device state.
   void resetHarness() {
-    clearScript();
-    clearCalls();
+    _stepCount = 0;
+    _nextStep = 0;
+    _callCount = 0;
+    _writeCalls = 0;
+    _writeReadCalls = 0;
     _violation = Violation::NONE;
   }
 
@@ -175,23 +169,6 @@ public:
     return true;
   }
 
-  void clearScript() {
-    for (size_t i = 0; i < _stepCount; ++i) {
-      _steps[i] = ScriptStep{};
-    }
-    _stepCount = 0;
-    _nextStep = 0;
-  }
-
-  void clearCalls() {
-    for (size_t i = 0; i < _callCount; ++i) {
-      _calls[i] = CallRecord{};
-    }
-    _callCount = 0;
-    _writeCalls = 0;
-    _writeReadCalls = 0;
-  }
-
   bool scriptConsumed() const {
     return _violation == Violation::NONE && _nextStep == _stepCount;
   }
@@ -265,26 +242,14 @@ private:
     return &_steps[_stepCount++];
   }
 
-  CallRecord* appendCall(TransferKind kind, uint8_t address,
-                         uint32_t timeoutMs, const uint8_t* txData,
-                         size_t txLen, size_t rxLen) {
+  CallRecord* appendCall(uint32_t timeoutMs) {
     if (_callCount >= MAX_CALLS) {
       setViolation(Violation::CALL_CAPACITY);
       return nullptr;
     }
     CallRecord& record = _calls[_callCount++];
     record = CallRecord{};
-    record.kind = kind;
-    record.address = address;
     record.timeoutMs = timeoutMs;
-    record.txLen = txLen;
-    record.rxLen = rxLen;
-    if (txData != nullptr) {
-      const size_t copyLen = txLen < sizeof(record.tx) ? txLen : sizeof(record.tx);
-      for (size_t i = 0; i < copyLen; ++i) {
-        record.tx[i] = txData[i];
-      }
-    }
     return &record;
   }
 
@@ -318,15 +283,12 @@ private:
     if (_writeCalls != UINT32_MAX) {
       ++_writeCalls;
     }
-    CallRecord* callRecord = appendCall(TransferKind::WRITE, address, timeoutMs,
-                                        data, len, 0);
+    CallRecord* callRecord = appendCall(timeoutMs);
     ScriptStep* step = consumeStep(TransferKind::WRITE);
 
-    Violation failure =
-        callRecord == nullptr ? Violation::CALL_CAPACITY : Violation::NONE;
-    if (failure != Violation::NONE) {
-      // Preserve the bounded-call-log failure.
-    } else if (!validateCommon(address, timeoutMs)) {
+    if (callRecord == nullptr) return contractViolationStatus(Violation::CALL_CAPACITY);
+    Violation failure = Violation::NONE;
+    if (!validateCommon(address, timeoutMs)) {
       failure = _violation;
     } else if (data == nullptr) {
       failure = Violation::NULL_BUFFER;
@@ -346,11 +308,7 @@ private:
 
     if (failure != Violation::NONE) {
       setViolation(failure);
-      const INA3221::Status result = contractViolationStatus(failure);
-      if (callRecord != nullptr) {
-        callRecord->result = result;
-      }
-      return result;
+      return contractViolationStatus(failure);
     }
 
     const bool commit = step->result.ok() ||
@@ -361,10 +319,6 @@ private:
     if (step->mutateAfter) {
       _registers[step->mutationReg] = step->mutationValue;
     }
-    if (callRecord != nullptr) {
-      callRecord->registerWriteCommitted = commit;
-      callRecord->result = step->result;
-    }
     return step->result;
   }
 
@@ -374,15 +328,12 @@ private:
     if (_writeReadCalls != UINT32_MAX) {
       ++_writeReadCalls;
     }
-    CallRecord* callRecord = appendCall(TransferKind::WRITE_READ, address,
-                                        timeoutMs, txData, txLen, rxLen);
+    CallRecord* callRecord = appendCall(timeoutMs);
     ScriptStep* step = consumeStep(TransferKind::WRITE_READ);
 
-    Violation failure =
-        callRecord == nullptr ? Violation::CALL_CAPACITY : Violation::NONE;
-    if (failure != Violation::NONE) {
-      // Preserve the bounded-call-log failure.
-    } else if (!validateCommon(address, timeoutMs)) {
+    if (callRecord == nullptr) return contractViolationStatus(Violation::CALL_CAPACITY);
+    Violation failure = Violation::NONE;
+    if (!validateCommon(address, timeoutMs)) {
       failure = _violation;
     } else if (txData == nullptr || rxData == nullptr) {
       failure = Violation::NULL_BUFFER;
@@ -398,43 +349,26 @@ private:
 
     if (failure != Violation::NONE) {
       setViolation(failure);
-      const INA3221::Status result = contractViolationStatus(failure);
-      if (callRecord != nullptr) {
-        callRecord->result = result;
-      }
-      return result;
+      return contractViolationStatus(failure);
     }
 
     const uint16_t value = _registers[step->reg];
-    const bool fullData = step->result.ok() ||
-                          step->readErrorEffect == ReadErrorEffect::FULL_DATA;
-    const bool firstByte =
+    const bool receivedData = step->result.ok() ||
         step->readErrorEffect == ReadErrorEffect::FIRST_BYTE_ONLY;
-    if (fullData || firstByte) {
+    if (receivedData) {
       rxData[0] = static_cast<uint8_t>((value >> 8) & 0xFF);
     }
-    if (fullData) {
+    if (step->result.ok()) {
       rxData[1] = static_cast<uint8_t>(value & 0xFF);
     }
 
-    const bool destructiveRead = fullData || firstByte;
-    if (destructiveRead && step->reg == INA3221::cmd::REG_MASK_ENABLE) {
+    if (receivedData && step->reg == INA3221::cmd::REG_MASK_ENABLE) {
+      callRecord->destructiveReadOccurred = true;
       _registers[step->reg] = static_cast<uint16_t>(
           _registers[step->reg] & static_cast<uint16_t>(~MASK_ENABLE_READ_CLEAR));
     }
     if (step->mutateAfter) {
       _registers[step->mutationReg] = step->mutationValue;
-    }
-    if (callRecord != nullptr) {
-      if (fullData || firstByte) {
-        callRecord->rx[0] = static_cast<uint8_t>((value >> 8) & 0xFF);
-      }
-      if (fullData) {
-        callRecord->rx[1] = static_cast<uint8_t>(value & 0xFF);
-      }
-      callRecord->destructiveReadOccurred =
-          destructiveRead && step->reg == INA3221::cmd::REG_MASK_ENABLE;
-      callRecord->result = step->result;
     }
     return step->result;
   }

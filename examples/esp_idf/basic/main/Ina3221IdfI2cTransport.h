@@ -26,8 +26,7 @@ struct Ina3221IdfTransferStats {
 };
 
 Ina3221IdfI2c& ina3221IdfTransportContext();
-bool ina3221IdfInitI2c(int sda, int scl, uint32_t freqHz, uint16_t timeoutMs,
-                       uint8_t address);
+bool ina3221IdfInitI2c(int sda, int scl, uint32_t freqHz, uint8_t address);
 void ina3221IdfDeinitI2c();
 INA3221::Status ina3221IdfSetAddress(uint8_t address);
 INA3221::Status ina3221IdfSetFrequency(uint32_t frequencyHz);

@@ -4,7 +4,6 @@
 #include <unity.h>
 
 #include <cstdint>
-#include <limits>
 #include <type_traits>
 
 #include "INA3221/INA3221.h"

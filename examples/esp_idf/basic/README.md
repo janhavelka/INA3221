@@ -48,8 +48,8 @@ FreeRTOS.
 
 ## Demonstrated ownership model
 
-`main/Ina3221IdfI2cTransport.*` is an example-local adapter. Each library
-callback maps to one `i2c_master_transmit()` or
+`main/Ina3221IdfI2cTransport.*` is an example-local adapter. After parameter
+validation, each library callback makes one `i2c_master_transmit()` or
 `i2c_master_transmit_receive()` attempt using the supplied timeout. It preserves
 `esp_err_t` in `Status::detail` and performs no hidden retry or recovery.
 
@@ -59,13 +59,24 @@ cancellation, and take-once results from one serialized context. Reusable
 applications should own their own adapter context beside the central I2C
 manager instead of copying the example singleton.
 
-Type `help` in the monitor for the authoritative CLI command list. It mirrors
-the Arduino example: every cooperative job kind plus manual/automatic polling,
-retained results/samples/alerts, full profile and health diagnostics, all chip
-setters, managed-register mismatch evidence, valid-address scanning and runtime
-selection, 10-400 kHz runtime clock changes with rollback, exact transfer
-counters, framed HIL commands, self-test, and bounded measurement/owner/frequency
-stress are available without Arduino compatibility code.
+## CLI use
+
+Type `help` for the full command list. Startup probes bus addresses and the
+initialization job checks the selected device. The `scan` command also checks
+identity at responding addresses from `0x40` through `0x43`. Use `scanina`
+for just those addresses. The `freq` command takes hertz from 10000 to 400000. When
+initialized, the example verifies identity after changing frequency and
+attempts rollback on failure.
+
+`job sample` follows the active triggered or continuous mode. Manual job
+starts turn automatic polling off. Use `job step 1` repeatedly or `job auto 1`
+after admission. The deadline runs while the console waits for input.
+
+Use a combined shunt and bus mode for `read` and `stress`. For `stress_mix`,
+select `mode sbc` with CH1 and CH2 enabled. The summary reports the first
+error. Use `diag` to inspect cached evidence and `verify` to check managed
+registers on the device. Verification reads Mask/Enable and consumes its
+read-clear flags. Adapter counters measure software operations.
 
 ## Validation boundary
 

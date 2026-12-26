@@ -14,7 +14,6 @@ import json
 import os
 import platform
 import re
-import statistics
 import subprocess
 import sys
 import time
@@ -96,10 +95,7 @@ class SoakSummary:
     command_counts: dict[str, int] = field(default_factory=dict)
     pass_count: int = 0
     fail_count: int = 0
-    consecutive_failure_bursts: int = 0
     max_consecutive_failures: int = 0
-    min_latency_s: float = 0.0
-    mean_latency_s: float = 0.0
     max_latency_s: float = 0.0
     worst_read_latency_s: float = 0.0
     reset_recovery_count: int = 0
@@ -1267,8 +1263,6 @@ def run_soak(
     summary = SoakSummary(status="PASS")
     summary.start_iso = now_iso()
     deadline = time.monotonic() + duration_s
-    latencies: list[float] = []
-    read_latencies: list[float] = []
     consecutive_failures = 0
 
     cycle = [
@@ -1309,9 +1303,9 @@ def run_soak(
             command_pacing_s,
         )
         summary.command_counts[step.command] = summary.command_counts.get(step.command, 0) + 1
-        latencies.append(result.elapsed_s)
+        summary.max_latency_s = max(summary.max_latency_s, result.elapsed_s)
         if "read" in step.command or "raw" in step.command or step.command in ("current 1", "power 1"):
-            read_latencies.append(result.elapsed_s)
+            summary.worst_read_latency_s = max(summary.worst_read_latency_s, result.elapsed_s)
         if step.command == "recover":
             summary.reset_recovery_count += 1
 
@@ -1326,8 +1320,6 @@ def run_soak(
             summary.max_consecutive_failures = max(
                 summary.max_consecutive_failures, consecutive_failures
             )
-            if consecutive_failures == 1:
-                summary.consecutive_failure_bursts += 1
             if "resync failed" in result.notes:
                 summary.status = "FAIL"
                 summary.stop_reason = (
@@ -1363,7 +1355,7 @@ def run_soak(
         summary.command_counts[final_step.command] = (
             summary.command_counts.get(final_step.command, 0) + 1
         )
-        latencies.append(final_result.elapsed_s)
+        summary.max_latency_s = max(summary.max_latency_s, final_result.elapsed_s)
         if final_result.status == "PASS":
             summary.pass_count += 1
         else:
@@ -1377,12 +1369,6 @@ def run_soak(
 
     summary.end_iso = now_iso()
     summary.elapsed_s = max(0.0, duration_s - max(0.0, deadline - time.monotonic()))
-    if latencies:
-        summary.min_latency_s = min(latencies)
-        summary.mean_latency_s = statistics.fmean(latencies)
-        summary.max_latency_s = max(latencies)
-    if read_latencies:
-        summary.worst_read_latency_s = max(read_latencies)
     if not summary.stop_reason:
         summary.stop_reason = "completed requested duration"
     return summary

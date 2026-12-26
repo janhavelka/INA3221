@@ -3,7 +3,6 @@
 
 #include "INA3221/INA3221.h"
 
-#include <climits>
 #include <cmath>
 #include <limits>
 
@@ -85,21 +84,12 @@ bool isPositiveFinite(float value) {
   return std::isfinite(value) && value > 0.0f;
 }
 
-uint8_t countEnabledChannels(const DeviceProfile& profile) {
+uint8_t countEnabledChannels(ChannelMask mask) {
   uint8_t count = 0;
-  for (uint8_t i = 0; i < 3U; ++i) {
-    if ((profile.enabledChannels & static_cast<ChannelMask>(1U << i)) != 0U)
-      ++count;
-  }
+  if ((mask & CHANNEL_1) != 0U) ++count;
+  if ((mask & CHANNEL_2) != 0U) ++count;
+  if ((mask & CHANNEL_3) != 0U) ++count;
   return count;
-}
-
-bool modeAllowsNoChannels(Mode mode) {
-  return isPowerDownMode(mode);
-}
-
-bool profileHasRequiredChannels(const DeviceProfile& profile) {
-  return modeAllowsNoChannels(profile.mode) || countEnabledChannels(profile) > 0;
 }
 
 bool isChannelEnabled(const DeviceProfile& profile, Channel ch) {
@@ -264,10 +254,7 @@ Status INA3221::maximumCycleTimeUs(const DeviceProfile& profile, Mode mode,
   if (isPowerDownMode(mode)) {
     return Status::Ok();
   }
-  const uint8_t channelCount = static_cast<uint8_t>(
-      ((profile.enabledChannels & CHANNEL_1) != 0U ? 1U : 0U) +
-      ((profile.enabledChannels & CHANNEL_2) != 0U ? 1U : 0U) +
-      ((profile.enabledChannels & CHANNEL_3) != 0U ? 1U : 0U));
+  const uint8_t channelCount = countEnabledChannels(profile.enabledChannels);
   if (channelCount == 0U) {
     return Status::Error(Err::INVALID_CONFIG, "No enabled channel");
   }
@@ -288,10 +275,7 @@ Status INA3221::maximumJobTransfers(JobKind kind,
                                     uint16_t& outTransfers) {
   Status st = _validateProfile(profile);
   if (!st.ok()) return st;
-  const uint8_t channels = static_cast<uint8_t>(
-      ((profile.enabledChannels & CHANNEL_1) != 0U ? 1U : 0U) +
-      ((profile.enabledChannels & CHANNEL_2) != 0U ? 1U : 0U) +
-      ((profile.enabledChannels & CHANNEL_3) != 0U ? 1U : 0U));
+  const uint8_t channels = countEnabledChannels(profile.enabledChannels);
   switch (kind) {
     case JobKind::INITIALIZE:
       outTransfers = static_cast<uint16_t>(2U + 3U * MANAGED_PROFILE_REGISTER_COUNT);
@@ -359,9 +343,7 @@ Status INA3221::enabledChannelCount(ChannelMask mask, uint8_t& outCount) {
   if ((mask & static_cast<ChannelMask>(~ALL_CHANNELS)) != 0U) {
     return Status::Error(Err::INVALID_PARAM, "Invalid channel mask");
   }
-  if ((mask & CHANNEL_1) != 0U) ++outCount;
-  if ((mask & CHANNEL_2) != 0U) ++outCount;
-  if ((mask & CHANNEL_3) != 0U) ++outCount;
+  outCount = countEnabledChannels(mask);
   return Status::Ok();
 }
 
@@ -549,10 +531,7 @@ Status INA3221::bind(const TransportConfig& transport,
   _transport = transport;
   if (_transport.offlineThreshold == 0U) _transport.offlineThreshold = 1U;
   _profile = profile;
-  _pendingProfile = profile;
   _bound = true;
-  _measurementConfigState = AppliedConfigState::UNKNOWN;
-  _alertConfigState = AppliedConfigState::UNKNOWN;
   _syncLegacyConfigViewFromProfile();
   return Status::Ok();
 }
@@ -662,9 +641,7 @@ void INA3221::_resetOperationState() {
   _jobTransfersLastPoll = 0;
   _jobProfileIndex = 0;
   _jobChannelIndex = 0;
-  _jobConsumeAlerts = false;
   _jobAnyWriteConfirmed = false;
-  _jobSampleMode = Mode::SHUNT_BUS_TRIG;
   _jobConversionStartMs = 0;
   _jobReadyAtMs = 0;
   _jobWaitDurationMs = 0;
@@ -761,7 +738,6 @@ Status INA3221::startTriggeredSample(Mode mode, uint32_t requestId,
   }
   Status st = _startJob(JobKind::TRIGGERED_SAMPLE, requestId, deadlineMs);
   if (!st.inProgress()) return st;
-  _jobSampleMode = mode;
   _jobStage = OperationStage::SAMPLE_WRITE_CONFIG;
   _sampleWork.enabledChannels = _profile.enabledChannels;
   _sampleWork.coherence = SampleCoherence::TRIGGERED_ATOMIC;
@@ -787,8 +763,6 @@ Status INA3221::startContinuousSample(uint32_t requestId, uint64_t deadlineMs,
   }
   Status st = _startJob(JobKind::CONTINUOUS_SAMPLE, requestId, deadlineMs);
   if (!st.inProgress()) return st;
-  _jobSampleMode = _profile.mode;
-  _jobConsumeAlerts = consumeAlertSnapshot;
   _jobStage = consumeAlertSnapshot ? OperationStage::SAMPLE_READ_MASK
                                     : OperationStage::SAMPLE_READ_CHANNELS;
   _sampleWork.enabledChannels = _profile.enabledChannels;
@@ -847,28 +821,13 @@ uint32_t INA3221::_clampedTransferTimeout(const PollContext& context) const {
   return timeout;
 }
 
-Status INA3221::_readRegister16WithTimeout(uint8_t reg, uint16_t& value,
-                                           uint32_t timeoutMs, bool tracked) {
-  if (reg == cmd::REG_MASK_ENABLE) {
-    return _readMaskEnableWithTimeout(value, nullptr, timeoutMs, tracked);
-  }
-  uint8_t rx[2] = {0, 0};
-  Status st = tracked
-                  ? _i2cWriteReadTracked(&reg, 1U, rx, sizeof(rx), timeoutMs)
-                  : _i2cWriteReadRaw(&reg, 1U, rx, sizeof(rx), timeoutMs);
-  if (!st.ok()) return st;
-  value = static_cast<uint16_t>((static_cast<uint16_t>(rx[0]) << 8U) | rx[1]);
-  return Status::Ok();
-}
-
-Status INA3221::_writeRegister16WithTimeout(uint8_t reg, uint16_t value,
-                                            uint32_t timeoutMs, bool tracked) {
+Status INA3221::_writeRegister16Tracked(uint8_t reg, uint16_t value,
+                                        uint32_t timeoutMs) {
   const uint8_t tx[3] = {
       reg,
       static_cast<uint8_t>((value >> 8U) & 0xFFU),
       static_cast<uint8_t>(value & 0xFFU)};
-  return tracked ? _i2cWriteTracked(tx, sizeof(tx), timeoutMs)
-                 : _i2cWriteRaw(tx, sizeof(tx), timeoutMs);
+  return _i2cWriteTracked(tx, sizeof(tx), timeoutMs);
 }
 
 void INA3221::_retainMaskEnable(uint16_t raw, AlertSnapshot* consumed) {
@@ -921,15 +880,12 @@ void INA3221::_decodeAlertFlags(uint16_t raw, AlertFlags& flags) {
   flags.conversionReady = (raw & cmd::MASK_CVRF) != 0U;
 }
 
-Status INA3221::_readMaskEnableWithTimeout(uint16_t& value,
-                                           AlertSnapshot* consumed,
-                                           uint32_t timeoutMs, bool tracked) {
-  const uint8_t reg = cmd::REG_MASK_ENABLE;
+Status INA3221::_readRegister16Tracked(uint8_t reg, uint16_t& value,
+                                       uint32_t timeoutMs,
+                                       AlertSnapshot* consumed) {
   uint8_t rx[2] = {0, 0};
-  Status st = tracked
-                  ? _i2cWriteReadTracked(&reg, 1U, rx, sizeof(rx), timeoutMs)
-                  : _i2cWriteReadRaw(&reg, 1U, rx, sizeof(rx), timeoutMs);
-  if (!st.ok() && _writeMayHaveReachedDevice(st)) {
+  Status st = _i2cWriteReadTracked(&reg, 1U, rx, sizeof(rx), timeoutMs);
+  if (!st.ok() && reg == cmd::REG_MASK_ENABLE && _writeMayHaveReachedDevice(st)) {
     // A failed combined transfer may still have reached this destructive read.
     // The callback does not expose a trustworthy partial-byte count, so make
     // possible lost alert evidence observable until the application takes it.
@@ -938,21 +894,24 @@ Status INA3221::_readMaskEnableWithTimeout(uint16_t& value,
   }
   if (!st.ok()) return st;
   value = static_cast<uint16_t>((static_cast<uint16_t>(rx[0]) << 8U) | rx[1]);
-  _retainMaskEnable(value, consumed);
-  _handoffConversionReady(value);
+  if (reg == cmd::REG_MASK_ENABLE) {
+    _retainMaskEnable(value, consumed);
+    _handoffConversionReady(value);
+  }
   return Status::Ok();
 }
 
 Status INA3221::_jobReadRegister(uint8_t reg, uint16_t& value,
                                  const PollContext& context,
-                                 uint8_t& transfersLeft) {
+                                 uint8_t& transfersLeft,
+                                 AlertSnapshot* consumed) {
   _lastCallbackInvoked = false;
   if (transfersLeft == 0U) return Status{Err::IN_PROGRESS, 0, "Transfer budget exhausted"};
   const uint32_t timeout = _clampedTransferTimeout(context);
   if (timeout == 0U) return Status::Error(Err::DEADLINE_EXPIRED, "Deadline expired");
   --transfersLeft;
   if (_jobTransfers < UINT16_MAX) ++_jobTransfers;
-  return _readRegister16WithTimeout(reg, value, timeout, true);
+  return _readRegister16Tracked(reg, value, timeout, consumed);
 }
 
 Status INA3221::_jobWriteRegister(uint8_t reg, uint16_t value,
@@ -964,7 +923,7 @@ Status INA3221::_jobWriteRegister(uint8_t reg, uint16_t value,
   if (timeout == 0U) return Status::Error(Err::DEADLINE_EXPIRED, "Deadline expired");
   --transfersLeft;
   if (_jobTransfers < UINT16_MAX) ++_jobTransfers;
-  return _writeRegister16WithTimeout(reg, value, timeout, true);
+  return _writeRegister16Tracked(reg, value, timeout);
 }
 
 bool INA3221::_writeMayHaveReachedDevice(const Status& status) const {
@@ -1008,17 +967,7 @@ Status INA3221::_desiredRegister(uint8_t index, const DeviceProfile& profile,
   value = 0;
   if (index == 0U) {
     reg = cmd::REG_CONFIG;
-    if ((profile.enabledChannels & CHANNEL_1) != 0U) value |= cmd::MASK_CH1EN;
-    if ((profile.enabledChannels & CHANNEL_2) != 0U) value |= cmd::MASK_CH2EN;
-    if ((profile.enabledChannels & CHANNEL_3) != 0U) value |= cmd::MASK_CH3EN;
-    value |= static_cast<uint16_t>(
-        (static_cast<uint16_t>(profile.averaging) << cmd::BIT_AVG) & cmd::MASK_AVG);
-    value |= static_cast<uint16_t>(
-        (static_cast<uint16_t>(profile.vBusCt) << cmd::BIT_VBUSCT) & cmd::MASK_VBUSCT);
-    value |= static_cast<uint16_t>(
-        (static_cast<uint16_t>(profile.vShCt) << cmd::BIT_VSHCT) & cmd::MASK_VSHCT);
-    value |= static_cast<uint16_t>(
-        (static_cast<uint16_t>(profile.mode) << cmd::BIT_MODE) & cmd::MASK_MODE);
+    value = _buildConfigRegister(profile);
     return Status::Ok();
   }
   if (index >= 1U && index <= 6U) {
@@ -1137,7 +1086,6 @@ void INA3221::_finishJobSuccess() {
     _pendingJobResult.sampleValid = true;
     _pendingJobResult.sample = _lastGoodSample;
   }
-  _pendingJobResult.profileGeneration = _profileGeneration;
 }
 
 Status INA3221::cancelJob() {
@@ -1215,7 +1163,7 @@ Status INA3221::getJobProgress(JobProgress& out) const {
     case OperationStage::POWER_VERIFY_CONFIG: out.stage = JobStage::VERIFY_POWER_STATE; break;
     case OperationStage::IDLE:
     default:
-      out.stage = _hasPendingJobResult ? JobStage::TERMINAL : JobStage::IDLE;
+      out.stage = JobStage::IDLE;
       break;
   }
   return Status::Ok();
@@ -1464,17 +1412,8 @@ Status INA3221::_pollSampleOperation(const PollContext& context,
                                      uint8_t& transfersLeft) {
   while (_jobState == JobTerminalState::ACTIVE) {
     if (_jobStage == OperationStage::SAMPLE_WRITE_CONFIG) {
-      uint8_t configReg = 0;
-      uint16_t configValue = 0;
-      DeviceProfile sampleProfile = _profile;
-      sampleProfile.mode = _jobSampleMode;
-      Status st = _desiredRegister(0U, sampleProfile, configReg, configValue);
-      if (!st.ok()) {
-        _finishJobFailure(st);
-        return st;
-      }
       uint64_t cycleUs = 0;
-      st = maximumCycleTimeUs(_profile, _jobSampleMode, cycleUs);
+      Status st = maximumCycleTimeUs(_profile, _profile.mode, cycleUs);
       if (!st.ok() || cycleUs > UINT64_MAX - CONVERSION_WAKE_MARGIN_US) {
         if (st.ok()) st = Status::Error(Err::ARITHMETIC_OVERFLOW,
                                         "Ready deadline overflow");
@@ -1508,7 +1447,8 @@ Status INA3221::_pollSampleOperation(const PollContext& context,
           return st;
         }
       }
-      st = _jobWriteRegister(configReg, configValue, context, transfersLeft);
+      st = _jobWriteRegister(cmd::REG_CONFIG, _buildConfigRegister(_profile),
+                             context, transfersLeft);
       if (st.inProgress()) return st;
       if (!st.ok()) {
         _finishJobFailure(st, true, cmd::REG_CONFIG);
@@ -1562,16 +1502,9 @@ Status INA3221::_pollSampleOperation(const PollContext& context,
     }
     if (_jobStage == OperationStage::SAMPLE_READ_MASK) {
       uint16_t raw = 0;
-      _lastCallbackInvoked = false;
-      const uint32_t timeout = _clampedTransferTimeout(context);
-      if (transfersLeft == 0U)
-        return Status{Err::IN_PROGRESS, 0, "Transfer budget exhausted"};
-      if (timeout == 0U)
-        return Status::Error(Err::DEADLINE_EXPIRED, "Deadline expired");
-      --transfersLeft;
-      if (_jobTransfers < UINT16_MAX) ++_jobTransfers;
-      Status st = _readMaskEnableWithTimeout(raw, &_sampleWork.alerts,
-                                             timeout, true);
+      Status st = _jobReadRegister(cmd::REG_MASK_ENABLE, raw, context,
+                                   transfersLeft, &_sampleWork.alerts);
+      if (st.inProgress()) return st;
       if (!st.ok()) {
         _finishJobFailure(st);
         return st;
@@ -1595,16 +1528,16 @@ Status INA3221::_pollSampleOperation(const PollContext& context,
       }
       if (_jobChannelIndex >= 3U) {
         QuantityMask required = 0;
-        if (modeReadsShunt(_jobSampleMode)) {
+        if (modeReadsShunt(_profile.mode)) {
           required |= static_cast<QuantityMask>(Quantity::SHUNT);
           required |= static_cast<QuantityMask>(Quantity::CURRENT);
         }
-        if (modeReadsBus(_jobSampleMode)) required |= static_cast<QuantityMask>(Quantity::BUS);
-        if (modeReadsBus(_jobSampleMode) && modeReadsShunt(_jobSampleMode))
+        if (modeReadsBus(_profile.mode)) required |= static_cast<QuantityMask>(Quantity::BUS);
+        if (modeReadsBus(_profile.mode) && modeReadsShunt(_profile.mode))
           required |= static_cast<QuantityMask>(Quantity::POWER);
         for (uint8_t i = 0; i < 3U; ++i) {
           if (!_sampleRaw[i].channelEnabled) continue;
-          Status st = _buildFixedReading(i, _jobSampleMode,
+          Status st = _buildFixedReading(i, _profile.mode,
                                          _sampleWork.channels[i]);
           if (!st.ok()) {
             _finishJobFailure(st);
@@ -1621,10 +1554,10 @@ Status INA3221::_pollSampleOperation(const PollContext& context,
       const Channel ch = static_cast<Channel>(_jobChannelIndex);
       uint8_t reg = 0;
       bool readingBus = false;
-      if (modeReadsShunt(_jobSampleMode) &&
+      if (modeReadsShunt(_profile.mode) &&
           !_sampleRaw[_jobChannelIndex].shuntValid) {
         reg = shuntRegAddr(ch);
-      } else if (modeReadsBus(_jobSampleMode) &&
+      } else if (modeReadsBus(_profile.mode) &&
                  !_sampleRaw[_jobChannelIndex].busValid) {
         reg = busRegAddr(ch);
         readingBus = true;
@@ -1658,16 +1591,11 @@ Status INA3221::_pollSampleOperation(const PollContext& context,
 
 Status INA3221::_pollPowerDownOperation(const PollContext& context,
                                         uint8_t& transfersLeft) {
-  uint8_t reg = 0;
-  uint16_t desired = 0;
-  Status st = _desiredRegister(0U, _pendingProfile, reg, desired);
-  if (!st.ok()) {
-    _finishJobFailure(st);
-    return st;
-  }
+  const uint8_t reg = cmd::REG_CONFIG;
+  const uint16_t desired = _buildConfigRegister(_pendingProfile);
   if (_jobStage == OperationStage::POWER_READ_CONFIG) {
     uint16_t actual = 0;
-    st = _jobReadRegister(reg, actual, context, transfersLeft);
+    Status st = _jobReadRegister(reg, actual, context, transfersLeft);
     if (st.inProgress()) return st;
     if (!st.ok()) {
       _finishJobFailure(st);
@@ -1684,7 +1612,7 @@ Status INA3221::_pollPowerDownOperation(const PollContext& context,
     _jobStage = OperationStage::POWER_WRITE_CONFIG;
   }
   if (_jobStage == OperationStage::POWER_WRITE_CONFIG) {
-    st = _jobWriteRegister(reg, desired, context, transfersLeft);
+    Status st = _jobWriteRegister(reg, desired, context, transfersLeft);
     if (st.inProgress()) return st;
     if (!st.ok()) {
       _finishJobFailure(st, true, reg);
@@ -1696,7 +1624,7 @@ Status INA3221::_pollPowerDownOperation(const PollContext& context,
   }
   if (_jobStage == OperationStage::POWER_VERIFY_CONFIG) {
     uint16_t actual = 0;
-    st = _jobReadRegister(reg, actual, context, transfersLeft);
+    Status st = _jobReadRegister(reg, actual, context, transfersLeft);
     if (st.inProgress()) return st;
     if (!st.ok()) {
       _finishJobFailure(st);
@@ -1757,10 +1685,6 @@ Status INA3221::pollJob(const PollContext& context) {
   const uint16_t used = static_cast<uint16_t>(_jobTransfers - before);
   _jobTransfersLastPoll = used > UINT8_MAX ? UINT8_MAX
                                            : static_cast<uint8_t>(used);
-  if (st.code == Err::DEADLINE_EXPIRED &&
-      _jobState == JobTerminalState::ACTIVE) {
-    _finishJobFailure(st);
-  }
   return st;
 }
 
@@ -2081,7 +2005,7 @@ Status INA3221::startConversion() {
   if (!_isTriggeredMode()) {
     return Status::Error(Err::INVALID_CONFIG, "Triggered mode required");
   }
-  if (_enabledChannelCount() == 0) {
+  if (_profile.enabledChannels == 0U) {
     return Status::Error(Err::INVALID_CONFIG, "At least one channel must be enabled");
   }
   if (_conversionStarted) {
@@ -2105,7 +2029,7 @@ Status INA3221::startConversion(Mode mode) {
   if (!isTriggeredMode(mode)) {
     return Status::Error(Err::INVALID_PARAM, "Must be a triggered mode");
   }
-  if (_enabledChannelCount() == 0) {
+  if (_profile.enabledChannels == 0U) {
     return Status::Error(Err::INVALID_CONFIG, "At least one channel must be enabled");
   }
   if (_conversionStarted) {
@@ -2163,7 +2087,6 @@ Status INA3221::startSingleShot(Mode mode, bool pollConversionReady) {
   if (!st.ok()) return st;
   st = startTriggeredSample(mode, UINT32_MAX - 2U, UINT64_MAX);
   if (st.inProgress()) {
-    _clearPollJob();
     _pollJobKind = PollJobKind::SINGLE_SHOT;
     _pollJobStage = PollJobStage::WRITE_CONFIG;
     _pollSampleMode = mode;
@@ -2220,7 +2143,6 @@ Status INA3221::startContinuousRead(bool pollConversionReady) {
   st = startContinuousSample(UINT32_MAX - 3U, UINT64_MAX,
                              pollConversionReady);
   if (st.inProgress()) {
-    _clearPollJob();
     _pollJobKind = PollJobKind::CONTINUOUS_READ;
     _pollJobStage = pollConversionReady ? PollJobStage::READ_READY
                                         : PollJobStage::READ_CHANNELS;
@@ -2577,7 +2499,8 @@ Status INA3221::writeConfig(uint16_t config) {
   if (!available.ok()) return available;
 
   if ((config & cmd::MASK_RST) != 0U) {
-    Status st = _writeRegister16Tracked(cmd::REG_CONFIG, config);
+    Status st = _writeRegister16Tracked(cmd::REG_CONFIG, config,
+                                        _transport.defaultTransferTimeoutMs);
     if (!st.ok()) {
       if (_writeMayHaveReachedDevice(st)) _handleResetWriteEffect(false);
       return st;
@@ -2599,11 +2522,12 @@ Status INA3221::writeConfig(uint16_t config) {
       (config & cmd::MASK_VSHCT) >> cmd::BIT_VSHCT);
   activeProfile.mode = static_cast<Mode>(
       (config & cmd::MASK_MODE) >> cmd::BIT_MODE);
-  if (!profileHasRequiredChannels(activeProfile)) {
+  if (!isPowerDownMode(activeProfile.mode) && activeProfile.enabledChannels == 0U) {
     return Status::Error(Err::INVALID_PARAM, "At least one channel must be enabled");
   }
 
-  Status st = _writeRegister16Tracked(cmd::REG_CONFIG, config);
+  Status st = _writeRegister16Tracked(cmd::REG_CONFIG, config,
+                                      _transport.defaultTransferTimeoutMs);
   if (!st.ok()) {
     if (_writeMayHaveReachedDevice(st)) {
       _clearLegacyConversionState();
@@ -2629,19 +2553,7 @@ Status INA3221::writeConfig(uint16_t config) {
 }
 
 Status INA3221::softReset() {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-  Status available = _requireNoOwnerJob();
-  if (!available.ok()) return available;
-
-  Status st = _writeRegister16Tracked(cmd::REG_CONFIG, cmd::MASK_RST);
-  if (!st.ok()) {
-    if (_writeMayHaveReachedDevice(st)) _handleResetWriteEffect(false);
-    return st;
-  }
-  _handleResetWriteEffect(true);
-  return Status::Ok();
+  return writeConfig(cmd::MASK_RST);
 }
 
 // ============================================================================
@@ -2914,7 +2826,6 @@ Status INA3221::startApplyMaskEnable(uint16_t writableBits) {
   if (!st.ok()) return st;
   st = startApplyProfile(next, UINT32_MAX - 4U, UINT64_MAX);
   if (st.inProgress()) {
-    _clearPollJob();
     _pollJobKind = PollJobKind::APPLY_MASK_ENABLE;
     _pollJobStage = PollJobStage::WRITE_MASK_ENABLE;
     _pollDeadlineDurationMs = durationMs;
@@ -3023,12 +2934,6 @@ uint32_t INA3221::getCycleTimeUs() const {
 // ============================================================================
 
 Status INA3221::_i2cWriteReadRaw(const uint8_t* txBuf, size_t txLen,
-                                 uint8_t* rxBuf, size_t rxLen) {
-  return _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen,
-                          _transport.defaultTransferTimeoutMs);
-}
-
-Status INA3221::_i2cWriteReadRaw(const uint8_t* txBuf, size_t txLen,
                                  uint8_t* rxBuf, size_t rxLen,
                                  uint32_t timeoutMs) {
   _lastCallbackInvoked = false;
@@ -3042,10 +2947,6 @@ Status INA3221::_i2cWriteReadRaw(const uint8_t* txBuf, size_t txLen,
   return _transport.i2cWriteRead(_profile.i2cAddress, txBuf, txLen,
                                  rxBuf, rxLen, timeoutMs,
                                  _transport.i2cUser);
-}
-
-Status INA3221::_i2cWriteRaw(const uint8_t* buf, size_t len) {
-  return _i2cWriteRaw(buf, len, _transport.defaultTransferTimeoutMs);
 }
 
 Status INA3221::_i2cWriteRaw(const uint8_t* buf, size_t len,
@@ -3063,12 +2964,6 @@ Status INA3221::_i2cWriteRaw(const uint8_t* buf, size_t len,
 }
 
 Status INA3221::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
-                                     uint8_t* rxBuf, size_t rxLen) {
-  return _i2cWriteReadTracked(txBuf, txLen, rxBuf, rxLen,
-                              _transport.defaultTransferTimeoutMs);
-}
-
-Status INA3221::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
                                      uint8_t* rxBuf, size_t rxLen,
                                      uint32_t timeoutMs) {
   Status st = _i2cWriteReadRaw(txBuf, txLen, rxBuf, rxLen, timeoutMs);
@@ -3076,10 +2971,6 @@ Status INA3221::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
     return st;
   }
   return _updateHealth(st);
-}
-
-Status INA3221::_i2cWriteTracked(const uint8_t* buf, size_t len) {
-  return _i2cWriteTracked(buf, len, _transport.defaultTransferTimeoutMs);
 }
 
 Status INA3221::_i2cWriteTracked(const uint8_t* buf, size_t len,
@@ -3104,7 +2995,8 @@ Status INA3221::readRegister16(uint8_t reg, uint16_t& value) {
   }
   Status available = _requireNoOwnerJob();
   if (!available.ok()) return available;
-  return _readRegister16Tracked(reg, value);
+  return _readRegister16Tracked(reg, value,
+                                _transport.defaultTransferTimeoutMs);
 }
 
 Status INA3221::writeRegister16(uint8_t reg, uint16_t value) {
@@ -3119,51 +3011,21 @@ Status INA3221::writeRegister16(uint8_t reg, uint16_t value) {
   if (!isWritableRegisterAddress(reg)) {
     return Status::Error(Err::READ_ONLY_REGISTER, "Register is read-only", reg);
   }
-  Status st = _writeRegister16Tracked(reg, value);
-  const bool resetWrite = reg == cmd::REG_CONFIG &&
-                          (value & cmd::MASK_RST) != 0U;
-  const bool configWriteMayHaveTakenEffect =
-      reg == cmd::REG_CONFIG && !resetWrite &&
-      (st.ok() || _writeMayHaveReachedDevice(st));
-  if (configWriteMayHaveTakenEffect) {
-    // Generic register access deliberately does not decode/synchronize the
-    // legacy Configuration view, so it cannot establish fresh provenance.
+  Status st = _writeRegister16Tracked(reg, value,
+                                      _transport.defaultTransferTimeoutMs);
+  if (!st.ok() && !_writeMayHaveReachedDevice(st)) return st;
+
+  if (reg == cmd::REG_CONFIG) {
+    if ((value & cmd::MASK_RST) != 0U) {
+      _handleResetWriteEffect(st.ok());
+      return st;
+    }
+    // A generic write leaves the cached Configuration view unchanged.
     _clearLegacyConversionState();
     _clearPollJob();
   }
-  if (resetWrite && st.ok()) {
-    _handleResetWriteEffect(true);
-  } else if (resetWrite && _writeMayHaveReachedDevice(st)) {
-    _handleResetWriteEffect(false);
-  } else if (st.ok()) {
-    _markRegisterUnknown(reg);
-  } else if (_writeMayHaveReachedDevice(st)) {
-    _markRegisterUnknown(reg);
-  }
+  _markRegisterUnknown(reg);
   return st;
-}
-
-Status INA3221::_readRegister16Tracked(uint8_t reg, uint16_t& value) {
-  if (reg == cmd::REG_MASK_ENABLE) {
-    return _readMaskEnableWithTimeout(
-        value, nullptr, _transport.defaultTransferTimeoutMs, true);
-  }
-  uint8_t rx[2] = {0, 0};
-  Status st = _i2cWriteReadTracked(&reg, 1, rx, sizeof(rx));
-  if (!st.ok()) {
-    return st;
-  }
-  value = (static_cast<uint16_t>(rx[0]) << 8) | rx[1];
-  return Status::Ok();
-}
-
-Status INA3221::_writeRegister16Tracked(uint8_t reg, uint16_t value) {
-  uint8_t tx[3] = {
-    reg,
-    static_cast<uint8_t>((value >> 8) & 0xFF),
-    static_cast<uint8_t>(value & 0xFF)
-  };
-  return _i2cWriteTracked(tx, sizeof(tx));
 }
 
 Status INA3221::_writeManagedRegisterVerified(uint8_t reg, uint16_t value,
@@ -3175,7 +3037,8 @@ Status INA3221::_writeManagedRegisterVerified(uint8_t reg, uint16_t value,
     // Clear and retain old flags before changing warning settings, as required
     // by datasheet section 7.6.2.16. A failed observation must prevent the write.
     uint16_t observed = 0;
-    Status st = _readRegister16Tracked(reg, observed);
+    Status st = _readRegister16Tracked(reg, observed,
+                                       _transport.defaultTransferTimeoutMs);
     if (!st.ok()) return st;
     uint8_t retainedReg = 0;
     uint16_t retainedValue = 0;
@@ -3193,7 +3056,8 @@ Status INA3221::_writeManagedRegisterVerified(uint8_t reg, uint16_t value,
   const Status priorHardwareDirtyStatus = _hardwareConfigDirtyStatus;
   // Compatibility calls intentionally write then verify even identical values:
   // unlike reconciliation, a Configuration write can retrigger conversion.
-  Status st = _writeRegister16Tracked(reg, value);
+  Status st = _writeRegister16Tracked(reg, value,
+                                      _transport.defaultTransferTimeoutMs);
   if (!st.ok()) {
     if (_writeMayHaveReachedDevice(st)) _markRegisterUnknown(reg);
     return st;
@@ -3201,7 +3065,8 @@ Status INA3221::_writeManagedRegisterVerified(uint8_t reg, uint16_t value,
   if (writeConfirmed != nullptr) *writeConfirmed = true;
   _markRegisterDirty(reg);
   uint16_t actual = 0;
-  st = _readRegister16Tracked(reg, actual);
+  st = _readRegister16Tracked(reg, actual,
+                              _transport.defaultTransferTimeoutMs);
   if (!st.ok()) return st;
   if (!_registerMatches(reg, actual, value)) {
     return Status::Error(Err::PROFILE_MISMATCH,
@@ -3235,7 +3100,8 @@ Status INA3221::_applyConfigVerified(const DeviceProfile& profile) {
 
 Status INA3221::_readRegister16Raw(uint8_t reg, uint16_t& value) {
   uint8_t rx[2] = {0, 0};
-  Status st = _i2cWriteReadRaw(&reg, 1, rx, sizeof(rx));
+  Status st = _i2cWriteReadRaw(&reg, 1U, rx, sizeof(rx),
+                               _transport.defaultTransferTimeoutMs);
   if (!st.ok()) {
     return st;
   }
@@ -3248,40 +3114,12 @@ Status INA3221::_readRegister16Raw(uint8_t reg, uint16_t& value) {
 // ============================================================================
 
 Status INA3221::_updateHealth(const Status& st) {
-  if (st.inProgress()) {
-    return st;
-  }
+  if (!st.ok()) return _recordFailure(st);
 
-  uint32_t nowMs = _nowMs();
-
-  if (st.ok()) {
-    _lastOkMs = nowMs;
-    _consecutiveFailures = 0;
-    if (_totalSuccess < UINT32_MAX) {
-      _totalSuccess++;
-    }
-
-    if (_initialized) _driverState = DriverState::READY;
-  } else {
-    _lastErrorMs = nowMs;
-    _lastError = st;
-
-    if (_consecutiveFailures < UINT8_MAX) {
-      _consecutiveFailures++;
-    }
-    if (_totalFailures < UINT32_MAX) {
-      _totalFailures++;
-    }
-
-    if (_initialized) {
-      if (_consecutiveFailures >= _transport.offlineThreshold) {
-        _driverState = DriverState::OFFLINE;
-      } else {
-        _driverState = DriverState::DEGRADED;
-      }
-    }
-  }
-
+  _lastOkMs = _nowMs();
+  _consecutiveFailures = 0;
+  if (_totalSuccess < UINT32_MAX) ++_totalSuccess;
+  if (_initialized) _driverState = DriverState::READY;
   return st;
 }
 
@@ -3290,8 +3128,7 @@ Status INA3221::_recordFailure(const Status& st) {
     return st;
   }
 
-  uint32_t nowMs = _nowMs();
-  _lastErrorMs = nowMs;
+  _lastErrorMs = _nowMs();
   _lastError = st;
 
   if (_consecutiveFailures < UINT8_MAX) {
@@ -3484,10 +3321,6 @@ void INA3221::_cooperativeYield() const {
     _transport.cooperativeYield(_transport.timeUser);
     return;
   }
-}
-
-uint8_t INA3221::_enabledChannelCount() const {
-  return countEnabledChannels(_profile);
 }
 
 bool INA3221::_isTriggeredMode() const {

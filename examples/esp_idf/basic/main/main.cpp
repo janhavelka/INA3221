@@ -8,7 +8,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <limits>
 #include <unistd.h>
 
 #include "INA3221/INA3221.h"
@@ -60,7 +59,6 @@ struct RegisterEvidence {
   uint16_t expected = 0;
   uint16_t actual = 0;
   uint16_t compareMask = 0xFFFFU;
-  bool readOk = false;
   INA3221::Status status = INA3221::Status::Ok();
 };
 
@@ -98,7 +96,6 @@ struct ChannelStressStats {
 
 struct StressStats {
   uint32_t startMs = 0;
-  uint32_t endMs = 0;
   int target = 0;
   int attempts = 0;
   int success = 0;
@@ -513,13 +510,12 @@ INA3221::DeviceProfile makeOwnerProfile(uint8_t address) {
   return profile;
 }
 
-bool initBus(uint8_t address) {
-  activeAddress = address;
-  if (!ina3221IdfInitI2c(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, I2C_TIMEOUT_MS, address)) {
+bool initBus() {
+  if (!ina3221IdfInitI2c(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, activeAddress)) {
     error("I2C init failed: %s", esp_err_to_name(ina3221IdfLastError()));
     return false;
   }
-  info("I2C initialized SDA=%d SCL=%d addr=0x%02X", I2C_SDA, I2C_SCL, address);
+  info("I2C initialized SDA=%d SCL=%d addr=0x%02X", I2C_SDA, I2C_SCL, activeAddress);
   return true;
 }
 
@@ -1095,7 +1091,7 @@ void printVerificationEvidence() {
       static_cast<unsigned>(lastVerification.readFailures));
   for (uint8_t i = 0; i < lastVerification.count; ++i) {
     const RegisterEvidence& item = lastVerification.registers[i];
-    if (!item.readOk) {
+    if (!item.status.ok()) {
       out("  REG 0x%02X %-11s READ_ERROR code=%s detail=%ld msg=%s\n",
           item.reg, registerName(item.reg), errToStr(item.status.code),
           static_cast<long>(item.status.detail), item.status.msg ? item.status.msg : "");
@@ -1145,8 +1141,7 @@ INA3221::Status verifyManagedRegisters() {
   for (uint8_t i = 0; i < lastVerification.count; ++i) {
     RegisterEvidence& item = lastVerification.registers[i];
     item.status = device.readRegister16(item.reg, item.actual);
-    item.readOk = item.status.ok();
-    if (!item.readOk) {
+    if (!item.status.ok()) {
       if (firstReadError.ok()) firstReadError = item.status;
       ++lastVerification.readFailures;
     } else if (((item.actual ^ item.expected) & item.compareMask) != 0U) {
@@ -1265,26 +1260,9 @@ void scanBus() {
   out("I2C scan:\n");
   uint8_t count = 0;
   for (uint8_t address = 0x08; address <= 0x77; ++address) {
-    INA3221::Status st = ina3221IdfProbeAddress(address, I2C_TIMEOUT_MS);
-    if (st.ok()) {
+    if (ina3221IdfProbeAddress(address, I2C_TIMEOUT_MS).ok()) {
       ++count;
-      out("  0x%02X", address);
-      uint8_t reg = INA3221::cmd::REG_MANUFACTURER_ID;
-      uint8_t rx[2] = {0, 0};
-      st = ina3221IdfI2cWriteReadAt(address, &reg, 1, rx, sizeof(rx), I2C_TIMEOUT_MS,
-                                    &ina3221IdfTransportContext());
-      if (st.ok()) {
-        const uint16_t mfg = static_cast<uint16_t>((rx[0] << 8) | rx[1]);
-        out(" mfg=0x%04X", mfg);
-      }
-      reg = INA3221::cmd::REG_DIE_ID;
-      st = ina3221IdfI2cWriteReadAt(address, &reg, 1, rx, sizeof(rx), I2C_TIMEOUT_MS,
-                                    &ina3221IdfTransportContext());
-      if (st.ok()) {
-        const uint16_t die = static_cast<uint16_t>((rx[0] << 8) | rx[1]);
-        out(" die=0x%04X", die);
-      }
-      out("\n");
+      out("  0x%02X\n", address);
     }
   }
   out("Found %u device(s)\n", static_cast<unsigned>(count));
@@ -1354,7 +1332,7 @@ void retainCurrentProfile() {
   }
 }
 
-INA3221::Status initializeDeviceAt(uint8_t address, bool automaticService) {
+INA3221::Status initializeDeviceAt(uint8_t address) {
   if (!isValidIna3221Address(address)) {
     return INA3221::Status::Error(INA3221::Err::INVALID_PARAM,
                                   "Address must be 0x40-0x43", address);
@@ -1398,7 +1376,7 @@ INA3221::Status initializeDeviceAt(uint8_t address, bool automaticService) {
       ownerDeadlineFor(INA3221::JobKind::INITIALIZE, profile));
   if (st.inProgress()) {
     ownerDemoPhase = OwnerDemoPhase::ACTIVE;
-    ownerAutoService = automaticService;
+    ownerAutoService = true;
     startupSamplePending = false;
   }
   return st;
@@ -1451,29 +1429,12 @@ INA3221::Status setExampleFrequency(uint32_t frequencyHz) {
 }
 
 void resetStressStats(int target) {
+  stressStats = StressStats{};
   stressStats.startMs = nowMs();
-  stressStats.endMs = 0;
   stressStats.target = target;
-  stressStats.attempts = 0;
-  stressStats.success = 0;
-  stressStats.errors = 0;
-  stressStats.lastError = INA3221::Status::Ok();
   for (int ch = 0; ch < 3; ++ch) {
-    ChannelStressStats& s = stressStats.channels[ch];
-    s.enabled = device.getChannelEnable(static_cast<INA3221::Channel>(ch));
-    s.hasSample = false;
-    s.minVshuntMv = std::numeric_limits<float>::max();
-    s.maxVshuntMv = std::numeric_limits<float>::lowest();
-    s.minVbusV = std::numeric_limits<float>::max();
-    s.maxVbusV = std::numeric_limits<float>::lowest();
-    s.minCurrentMa = std::numeric_limits<float>::max();
-    s.maxCurrentMa = std::numeric_limits<float>::lowest();
-    s.minPowerMw = std::numeric_limits<float>::max();
-    s.maxPowerMw = std::numeric_limits<float>::lowest();
-    s.sumVshuntMv = 0.0;
-    s.sumVbusV = 0.0;
-    s.sumCurrentMa = 0.0;
-    s.sumPowerMw = 0.0;
+    stressStats.channels[ch].enabled =
+        device.getChannelEnable(static_cast<INA3221::Channel>(ch));
   }
 }
 
@@ -1513,8 +1474,7 @@ void updateStressStats(const INA3221::ChannelMeasurement* ch1,
 }
 
 void printStressSummary() {
-  stressStats.endMs = nowMs();
-  const uint32_t elapsed = stressStats.endMs - stressStats.startMs;
+  const uint32_t elapsed = nowMs() - stressStats.startMs;
   out("=== Stress Summary ===\n");
   out("  Target: %d\n", stressStats.target);
   out("  Attempts: %d\n", stressStats.attempts);
@@ -2243,7 +2203,7 @@ void processCommand(char* line) {
       warn("Invalid address; use init [0x40-0x43]");
       return;
     }
-    printStatus(initializeDeviceAt(address, true));
+    printStatus(initializeDeviceAt(address));
   } else if (std::strcmp(cmd, "end") == 0) {
     const INA3221::Status idle = requireIdleOwnerJob();
     if (!idle.ok()) {
@@ -2664,7 +2624,7 @@ void processCommand(char* line) {
 
 void setupExample() {
   info("=== INA3221 Native ESP-IDF Bringup Example ===");
-  if (!initBus(activeAddress)) {
+  if (!initBus()) {
     return;
   }
   scanBus();

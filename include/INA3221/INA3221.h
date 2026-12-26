@@ -316,7 +316,8 @@ public:
   /// than rejected.
   Status bind(const TransportConfig& transport, const DeviceProfile& profile);
 
-  /// @brief Release the binding and discard active, pending, and cached state.
+  /// @brief Release the binding and discard jobs, pending results, cached
+  /// samples and alert evidence. Lifetime health counters are preserved.
   /// @note Performs no I2C and does not power down the physical device.
   void unbind();
 
@@ -335,10 +336,9 @@ public:
   /// @return Verification state of alert-related managed registers.
   AppliedConfigState alertConfigState() const { return _alertConfigState; }
 
-  /// @return Generation counter incremented after a profile job is fully
-  /// verified, after any typed setter commits a verified register write, and
-  /// after setShuntResistance() changes host-only calibration, so a cached
-  /// SampleBatch can always be matched against the calibration that produced it.
+  /// @return Generation of the retained profile for this binding. Verified
+  /// profile jobs, typed writes and host calibration updates advance the
+  /// counter. It saturates at UINT32_MAX and resets to zero on unbind().
   uint32_t profileGeneration() const { return _profileGeneration; }
 
   /// @brief Start identity verification and complete profile reconciliation.
@@ -466,9 +466,8 @@ public:
   /// @note Success retains POWER_DOWN as the desired mode. recover() keeps the
   ///       device powered down; apply a measurement profile to wake it.
   Status powerDown();
-  /// Bus-silent release of the binding and all cached state; equivalent to
-  /// unbind(). The physical device keeps its current configuration and
-  /// continues converting.
+  /// Release the binding as in unbind(). The device stays in its current
+  /// hardware mode and continuous conversions can continue.
   /// @note Call powerDown() first when the device must actually be powered
   ///       down and shutdown I2C failures must be observed.
   void end();
@@ -478,8 +477,9 @@ public:
 
   /// @return Non-owning reference to the cached legacy compatibility view.
   /// @note The owner engine uses transportConfig() and deviceProfile() as its
-  ///       authoritative contracts. Raw Configuration writes may temporarily
-  ///       make this observed view differ until reconciliation.
+  ///       authoritative contracts. A successful writeConfig() or confirmed
+  ///       reset can change the view without changing the retained profile.
+  ///       Raw reads and non-reset writeRegister16() calls leave it unchanged.
   const Config& getConfig() const { return _legacyConfigView; }
 
   // === Diagnostics and recovery ===
@@ -616,8 +616,8 @@ public:
   ///       admission clears that provenance instead.
   Status cancelConversion();
   /// Read conversion-ready state with Status propagation.
-  /// @note This reads Mask/Enable and therefore clears CVRF and latched alert flags
-  ///       per the INA3221 register semantics.
+  /// @note Cached legacy readiness is returned without I2C. A fresh
+  ///       Mask/Enable read consumes CVRF and latched alert flags.
   /// @param ready Receives the observed conversion-ready state.
   /// @return OK after a valid observation, or a precondition/transport error.
   /// Before the configured conversion delay has elapsed this returns OK with
@@ -711,8 +711,7 @@ public:
   ///         single-shot conversion; otherwise the write/readback status.
   Status setMode(Mode mode);
 
-  /// @return Latest observed legacy operating mode; this may differ from
-  /// deviceProfile() after a raw writeConfig() or software reset.
+  /// @return Cached operating mode from getConfig().
   Mode getMode() const { return _legacyConfigView.mode; }
 
   /// @brief Write a new averaging setting through the compatibility API.
@@ -720,8 +719,7 @@ public:
   /// @return Status from validation, Configuration write, and readback verification.
   Status setAveraging(Averaging avg);
 
-  /// @return Latest observed legacy averaging setting; this may differ from
-  /// deviceProfile() after a raw writeConfig() or software reset.
+  /// @return Cached averaging setting from getConfig().
   Averaging getAveraging() const { return _legacyConfigView.averaging; }
 
   /// Set bus-voltage conversion time.
@@ -729,16 +727,14 @@ public:
   /// @return Status from validation, Configuration write, and readback verification.
   Status setVBusConvTime(ConvTime ct);
   /// Get bus-voltage conversion time.
-  /// @return Latest observed legacy bus-voltage conversion-time setting; this may
-  /// differ from deviceProfile() after a raw writeConfig() or software reset.
+  /// @return Cached bus-voltage conversion-time setting from getConfig().
   ConvTime getVBusConvTime() const { return _legacyConfigView.vBusCt; }
   /// Cross-library naming alias for setVBusConvTime().
   /// @param ct Desired conversion-time setting.
   /// @return Status from setVBusConvTime().
   Status setVbusConvTime(ConvTime ct) { return setVBusConvTime(ct); }
   /// Cross-library naming alias for getVBusConvTime().
-  /// @return Latest observed legacy bus-voltage conversion-time setting; this may
-  /// differ from deviceProfile() after a raw writeConfig() or software reset.
+  /// @return Cached bus-voltage conversion-time setting from getConfig().
   ConvTime getVbusConvTime() const { return getVBusConvTime(); }
 
   /// Set shunt-voltage conversion time.
@@ -746,16 +742,14 @@ public:
   /// @return Status from validation, Configuration write, and readback verification.
   Status setVShuntConvTime(ConvTime ct);
   /// Get shunt-voltage conversion time.
-  /// @return Latest observed legacy shunt-voltage conversion-time setting; this may
-  /// differ from deviceProfile() after a raw writeConfig() or software reset.
+  /// @return Cached shunt-voltage conversion-time setting from getConfig().
   ConvTime getVShuntConvTime() const { return _legacyConfigView.vShCt; }
   /// Cross-library naming alias for setVShuntConvTime().
   /// @param ct Desired conversion-time setting.
   /// @return Status from setVShuntConvTime().
   Status setVshuntConvTime(ConvTime ct) { return setVShuntConvTime(ct); }
   /// Cross-library naming alias for getVShuntConvTime().
-  /// @return Latest observed legacy shunt-voltage conversion-time setting; this may
-  /// differ from deviceProfile() after a raw writeConfig() or software reset.
+  /// @return Cached shunt-voltage conversion-time setting from getConfig().
   ConvTime getVshuntConvTime() const { return getVShuntConvTime(); }
 
   /// @brief Enable or disable one channel through the compatibility API.
@@ -1116,7 +1110,7 @@ public:
   /// @return Datasheet-typical time for one configured compatibility conversion.
   uint32_t getConversionTimeUs() const;
 
-  /// @return Datasheet-typical full enabled-channel cycle time, saturated to uint32_t.
+  /// @return Datasheet-typical full enabled-channel cycle time in microseconds.
   uint32_t getCycleTimeUs() const;
 
 private:
@@ -1152,15 +1146,10 @@ private:
   Status _pollSampleOperation(const PollContext& context, uint8_t& transfersLeft);
   Status _pollPowerDownOperation(const PollContext& context, uint8_t& transfersLeft);
   Status _jobReadRegister(uint8_t reg, uint16_t& value,
-                          const PollContext& context, uint8_t& transfersLeft);
+                          const PollContext& context, uint8_t& transfersLeft,
+                          AlertSnapshot* consumed = nullptr);
   Status _jobWriteRegister(uint8_t reg, uint16_t value,
                            const PollContext& context, uint8_t& transfersLeft);
-  Status _readRegister16WithTimeout(uint8_t reg, uint16_t& value,
-                                    uint32_t timeoutMs, bool tracked);
-  Status _writeRegister16WithTimeout(uint8_t reg, uint16_t value,
-                                     uint32_t timeoutMs, bool tracked);
-  Status _readMaskEnableWithTimeout(uint16_t& value, AlertSnapshot* consumed,
-                                    uint32_t timeoutMs, bool tracked);
   void _retainMaskEnable(uint16_t raw, AlertSnapshot* consumed);
   void _handoffConversionReady(uint16_t raw);
   static void _decodeAlertFlags(uint16_t raw, AlertFlags& flags);
@@ -1197,24 +1186,19 @@ private:
 
   // === Transport Wrappers ===
   Status _i2cWriteReadRaw(const uint8_t* txBuf, size_t txLen,
-                          uint8_t* rxBuf, size_t rxLen);
-  Status _i2cWriteReadRaw(const uint8_t* txBuf, size_t txLen,
                           uint8_t* rxBuf, size_t rxLen, uint32_t timeoutMs);
-  Status _i2cWriteRaw(const uint8_t* buf, size_t len);
   Status _i2cWriteRaw(const uint8_t* buf, size_t len, uint32_t timeoutMs);
-  Status _i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
-                              uint8_t* rxBuf, size_t rxLen);
   Status _i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
                               uint8_t* rxBuf, size_t rxLen,
                               uint32_t timeoutMs);
-  Status _i2cWriteTracked(const uint8_t* buf, size_t len);
   Status _i2cWriteTracked(const uint8_t* buf, size_t len,
                           uint32_t timeoutMs);
 
   // === Register Access ===
   Status _readRegister16Raw(uint8_t reg, uint16_t& value);
-  Status _readRegister16Tracked(uint8_t reg, uint16_t& value);
-  Status _writeRegister16Tracked(uint8_t reg, uint16_t value);
+  Status _readRegister16Tracked(uint8_t reg, uint16_t& value, uint32_t timeoutMs,
+                                AlertSnapshot* consumed = nullptr);
+  Status _writeRegister16Tracked(uint8_t reg, uint16_t value, uint32_t timeoutMs);
   Status _writeManagedRegisterVerified(uint8_t reg, uint16_t value,
                                        bool* writeConfirmed = nullptr);
   Status _applyConfigVerified(const DeviceProfile& profile);
@@ -1236,7 +1220,6 @@ private:
   uint32_t _nowMs() const;
   void _cooperativeYield() const;
 
-  uint8_t _enabledChannelCount() const;
   bool _isTriggeredMode() const;
   bool _isContinuousMode() const;
 
@@ -1297,9 +1280,7 @@ private:
   uint8_t _jobTransfersLastPoll = 0;
   uint8_t _jobProfileIndex = 0;
   uint8_t _jobChannelIndex = 0;
-  bool _jobConsumeAlerts = false;
   bool _jobAnyWriteConfirmed = false;
-  Mode _jobSampleMode = Mode::SHUNT_BUS_TRIG;
   uint64_t _jobConversionStartMs = 0;
   uint64_t _jobReadyAtMs = 0;
   uint64_t _jobWaitDurationMs = 0;
