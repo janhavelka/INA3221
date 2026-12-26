@@ -14,6 +14,8 @@ Compiled the production core with g++ in C++17 mode and a focused deterministic 
 
 ## 1. Blocking continuous reads can exceed the explicit overall timeout without a clock hook
 
+**Medium severity.** A host probe charged each successful callback its assigned budget and measured a combined 2 ms against a 1 ms limit. Each callback remains bounded. This affects the no-clock compatibility path.
+
 [`src/INA3221.cpp:2327-2354`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L2327-L2354) · [`src/INA3221.cpp:825-845`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L825-L845) · [`src/INA3221.cpp:3454-3458`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L3454-L3458) · [`include/INA3221/INA3221.h:675-686`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/include/INA3221/INA3221.h#L675-L686) · [`include/INA3221/Config.h:174`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/include/INA3221/Config.h#L174)
 
 **Reproduction** Configure a continuous shunt-plus-bus profile with only CH1 enabled and omit the optional nowMs hook. Call readBlocking for CH1 with a 1 ms timeout. Both transfer callbacks consume the 1 ms timeout supplied to each.
@@ -24,7 +26,9 @@ Compiled the production core with g++ in C++17 mode and a focused deterministic 
 
 **Regression test** Exercise a continuous one-channel two-register read without nowMs using a fake bus that models each callback consuming its full assigned timeout. A 1 ms overall deadline must reject admission or terminate before a second 1 ms attempt.
 
-## 2. Blocking reads succeed with fabricated zero measurements for disabled requested channels
+## 2. Blocking reads return success and zeros for requested disabled channels
+
+**Medium severity.** The blocking wrapper overwrote a sentinel with zero and returned success for a disabled output. The staged API exposes channel validity, but the compatibility result has no such mask.
 
 [`include/INA3221/INA3221.h:24-30`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/include/INA3221/INA3221.h#L24-L30) · [`include/INA3221/INA3221.h:675-691`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/include/INA3221/INA3221.h#L675-L691) · [`src/INA3221.cpp:1588-1616`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L1588-L1616) · [`src/INA3221.cpp:2301-2306`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L2301-L2306) · [`src/INA3221.cpp:2366-2380`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L2366-L2380) · [`src/INA3221.cpp:107-125`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L107-L125)
 
@@ -36,13 +40,15 @@ Compiled the production core with g++ in C++17 mode and a focused deterministic 
 
 **Regression test** Request only a disabled channel and then request enabled and disabled channels together. Both must report unavailable data and preserve the caller's output on failure. Also cover a mode that cannot supply all ChannelMeasurement quantities.
 
-## 3. A proven device identity mismatch leaves production sampling enabled
+## 3. Failed identity verification during recovery leaves sampling enabled
+
+**Medium severity.** A host probe returned a die-ID mismatch and then admitted another sample without rechecking identity. The caller sees the recovery error. The mismatched read alone cannot establish that the physical device was replaced.
 
 [`src/INA3221.cpp:1305-1338`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L1305-L1338) · [`src/INA3221.cpp:1063-1101`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L1063-L1101) · [`src/INA3221.cpp:774-799`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L774-L799) · [`src/INA3221.cpp:1103-1137`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/src/INA3221.cpp#L1103-L1137) · [`README.md:291-304`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/README.md#L291-L304) · [`test/test_basic.cpp:614-628`](https://github.com/janhavelka/INA3221/blob/365849e325c6ee4169fa15e4de4224b120aefc98/test/test_basic.cpp#L614-L628)
 
 **Reproduction** Successfully initialize the device, then change the responder's die ID to zero. Call recover, which returns DIE_ID_MISMATCH. Submit a continuous production sample job and let its register reads succeed.
 
-**Observed behavior** Both profile certainty families survive the explicit wrong-device observation as APPLIED. The sample job is admitted and publishes sampleValid=true with a valid channel, even though the required device is demonstrably absent. A successful transfer can also restore passive READY health despite the proven identity failure.
+**Observed behavior** `recover()` reports `DIE_ID_MISMATCH`. Because identification fails before any profile write, the previous `APPLIED` state remains in place. The next continuous job can publish `sampleValid=true` without another identity check. Successful transfers can also restore `READY`. The probe changed only the returned ID register.
 
 **Recommended fix** Invalidate configuration certainty and production admission on a definite identity mismatch, retaining a recovery path that requires both identity checks and full profile verification before managed sampling resumes. Raw diagnostic access can remain available.
 
